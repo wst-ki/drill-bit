@@ -12,6 +12,8 @@ from .client import DownloadError, HttpClient, sha256_file
 from .config import (
     DEFAULT_CHUNK_MIB,
     DEFAULT_CONCURRENCY,
+    DEFAULT_LOW_SPEED_LIMIT,
+    DEFAULT_LOW_SPEED_TIME,
     DEFAULT_MAX_R2_INFLIGHT_GIB,
     DEFAULT_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -39,6 +41,8 @@ def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--resolve-ip", default=None, help="临时固定 CF/服务端入口 IP（保持 TLS/SNI 校验）")
     parser.add_argument("--ca-file", type=Path, default=None, help="可选可信 CA 证书文件路径")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--low-speed-limit", type=int, default=DEFAULT_LOW_SPEED_LIMIT, help="低速熔断阈值（字节/秒，0 关闭）")
+    parser.add_argument("--low-speed-time", type=int, default=DEFAULT_LOW_SPEED_TIME, help="低速持续触发秒数（0 关闭）")
     parser.add_argument("--engine", choices=("auto", "curl", "stdlib"), default="auto")
     parser.add_argument("--allow-http", action="store_true", help="仅限本地测试：允许明文 HTTP")
 
@@ -167,6 +171,8 @@ def _make_http_client(args: argparse.Namespace, cfg: dict[str, Any]) -> HttpClie
     return HttpClient(
         resolve_ip=resolve_ip,
         timeout=args.timeout,
+        low_speed_limit=args.low_speed_limit,
+        low_speed_time=args.low_speed_time,
         ca_file=args.ca_file,
         allow_http=args.allow_http,
         engine=args.engine,

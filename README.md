@@ -31,14 +31,14 @@
 
 | 你的可用资源 | 选用模块 | 说明 |
 |---|---|---|
-| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`**（CF 默认） | 128 MiB 分块滑动窗口，**R2 峰值驻留默认 ≤ 5 GiB**，消费一块立即 `DELETE` 一块，不爆 10 GB 免费层 |
-| 免费 CF 账号 + 可托管域名（未开 R2） | **`cf-proxy`** | 仅用 Worker 做流式 Range 透传，不需要开通 R2 或绑定支付方式 |
-| 仅有免费 CF 账号（无域名） | **`cf-r2` / `cf-proxy`**（`*.workers.dev`） | 直接使用 CF 免费分配的 `*.workers.dev` 子域（可配合 `--resolve-ip`）；国内可达性与稳定性低于自定义域名，作零域名退路 |
-| Colab + OneDrive / Google Drive | **`colab-rclone`** + **`openlist`** | 先跑 `stage` 在 Colab 用 `rclone` 把数据写入网盘，再由本地 `pull` 经 OpenList + CF 域名拉回 |
+| 免费 CF 账号 + 可托管域名（**速度首选**） | **`cf-proxy` + `--resolve-ip`** | 仅用 Worker 做流式 Range 透传，零 R2 存储、免绑卡；实测配合 `--resolve-ip` 跑出 `28.5 MiB/s`（`128 MiB × 8` 达 `40.7 MiB/s`） |
+| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`** | 128 MiB 分块滑动窗口，**R2 峰值驻留默认 ≤ 5 GiB**，消费即删；因经 R2 两段串行吞吐低于 `cf-proxy`（实测 `3.5 MiB/s`），适合需要 R2 缓冲的场景 |
+| 仅有免费 CF 账号（无域名） | `*.workers.dev`（退路） | 实测在大陆与香港受限网络均不可达（`curl 28` / `HTTP 000`），仅限非受限网络或验证环境 |
+| Colab + OneDrive / Google Drive | **`colab-rclone`** + **`openlist`** | 先跑 `stage` 在 Colab 用 `rclone` 把数据写入网盘，再由本地 `pull` 经 OpenList + CF 域名拉回（已有生产链实测 `43.9 MiB/s`） |
 | 已有 OpenList 实例 | **`openlist`** | 兼容 OpenList `/api/fs/get`、`/api/fs/list` 与同源签名直链分块下载 |
 | 源站本就高速 / 海外主机 | **`direct`** | 无中转直连，保留并发分块、锁保护、断点续传与 SHA-256 校验 |
 
-> **关于 Cloudflare 域名要求**：`*.workers.dev` 与 `*.r2.dev` 在国内多数网络环境下较不稳定或容易受阻，因此建议准备 **1 个可由 Cloudflare DNS 完整托管（位于公共后缀列表 PSL 内、可修改 NS）的自有域名或合规免费二级域名**。若暂时没有任何域名，也可将 Worker 发布在免费 `*.workers.dev` 子域上配合 `--resolve-ip` 作为临时零域名退路。
+> **关于 Cloudflare 域名与优选入口**：`*.workers.dev` 与 `*.r2.dev` 在受限网络下实测不可用，建议准备 **1 个可由 Cloudflare DNS 完整托管（位于公共后缀列表 PSL 内、可修改 NS）的自有域名或合规免费二级域名**；且 CF 默认 DNS 易落到低速节点，强烈建议配合 `--resolve-ip` 指定边缘入口 IP。实测数据详见 [docs/free-tier-ablation-2026-12.md](docs/free-tier-ablation-2026-12.md)。
 
 ## 目录结构
 
@@ -87,30 +87,36 @@ npx wrangler secret put TRANSIT_TOKEN
 python3 scripts/drill.py init-config
 ```
 
-**探测目标并拉取（`cf-r2` 默认 128 MiB 分块、R2 峰值 ≤ 5 GiB）：**
+**探测目标并拉取（推荐速度首选 `cf-proxy` + 自定义域名 + `--resolve-ip`）：**
 ```bash
 export DRILL_CF_TOKEN="your-long-random-token"
 
 python3 scripts/drill.py probe \
-  --relay cf-r2 \
+  --relay cf-proxy \
   --worker-url https://your-worker.example.com \
+  --resolve-ip <CF_EDGE_IP> \
   --target 'https://example.org/remote-sensing/sample.tif'
 
+# 默认 128 MiB × 4 并发；带宽充裕时可尝试 --concurrency 8（并发 >=16 可能反降）
 python3 scripts/drill.py pull \
-  --relay cf-r2 \
+  --relay cf-proxy \
   --worker-url https://your-worker.example.com \
+  --resolve-ip <CF_EDGE_IP> \
   --target 'https://example.org/remote-sensing/sample.tif' \
   --output ./downloads/sample.tif
 ```
 
-**上游不支持 HTTP Range 或未开通 R2 时，切换到 `cf-proxy`：**
+**需要 R2 分块缓冲时，切换到 `cf-r2`（默认 128 MiB 分块、R2 峰值 ≤ 5 GiB、消费即删）：**
 ```bash
 python3 scripts/drill.py pull \
-  --relay cf-proxy \
+  --relay cf-r2 \
   --worker-url https://your-worker.example.com \
-  --target 'https://example.org/remote-sensing/archive.tar.gz' \
-  --output ./downloads/archive.tar.gz
+  --resolve-ip <CF_EDGE_IP> \
+  --target 'https://example.org/remote-sensing/sample.tif' \
+  --output ./downloads/sample.tif
 ```
+
+> **后台长任务与断点防挂死提示**：客户端默认内置低速熔断（`--low-speed-limit 1024 --low-speed-time 30`）防止静默断流假死；远程 SSH 后台跑长任务时，请使用 `setsid python3 scripts/drill.py pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin` 因 SSH 会话断开导致中断或读空凭据。
 
 **Colab + rclone 两阶段中转（详见 [relays/colab-rclone/README.md](relays/colab-rclone/README.md)）：**
 ```bash

@@ -11,11 +11,11 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 
 | 用户基础设施 | 推荐 `--relay` | 机制与约束 |
 |---|---|---|
-| 免费 CF 账号 + 可托管域名 + 已开通 R2 | **`cf-r2`**（CF 路线默认） | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 本地拉取并校验 → 立即 `DELETE`；安全低于 10 GB 免费层 |
-| 免费 CF 账号 + 可托管域名（未开 R2 / 无外币卡） | **`cf-proxy`** | 纯 Worker Range 透传流式代理，零 R2 存储消耗；也适用于不支持 HTTP 206 Range 的上游源 |
-| 仅有免费 CF 账号（完全无域名） | **`cf-r2` / `cf-proxy`**（`*.workers.dev`） | 临时退路：直接填写免费 `*.workers.dev` 地址（按需配 `--resolve-ip`）；国内不如自定义域名稳定 |
+| 免费 CF 账号 + 可托管域名（**速度首选**） | **`cf-proxy` + `--resolve-ip`** | 纯 Worker Range 透传流式代理，零 R2 存储与绑卡门槛；实测配合 `--resolve-ip` 达 `28.5 MiB/s`（`128 MiB × 8` 达 `40.7 MiB/s`） |
+| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`** | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 拉取校验 → 立即 `DELETE`；两段串行吞吐低于 `cf-proxy`（实测 `3.5 MiB/s`） |
+| 仅有免费 CF 账号（完全无域名） | `*.workers.dev`（退路） | 实测在大陆与香港受限网络均不可达，仅限非受限网络或验证环境 |
 | 有 Colab + OneDrive / Google Drive | **`colab-rclone`** (`stage`) → **`openlist`** / **`colab-rclone`** (`pull`) | 先由 Colab + `rclone` 海外高带宽拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名或 `rclone` 断点回拉 |
-| 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取 |
+| 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取（生产链实测 `43.9 MiB/s`） |
 | 源站国内直连够快 / 海外本机运行 | **`direct`** | 无中转直连，复用同一套分块、断点续传与 SHA-256 校验引擎 |
 
 ## 2. 标准执行流程（先探测，再传输）
@@ -38,9 +38,9 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --target 'https://example.org/dataset/scene.tif' \
      --output ./downloads/scene.tif
    ```
-   - 默认 `--chunk-mib 128`、`--concurrency 4`、`--max-inflight-gib 5.0`。
-   - 若提供 `--list urls.txt` 或 `--list staged_manifest.json`，改用 `--out-dir ./downloads`。
-   - 需要临时指定 Cloudflare 接入 IP 时，传 `--resolve-ip <IP>`（保留域名与 TLS/SNI 校验，不改系统 `hosts`）。
+   - 默认 `--chunk-mib 128`、`--concurrency 4`（带宽充裕可试用 `8`，`≥16` 可能退化）、`--low-speed-limit 1024`、`--low-speed-time 30`。
+   - 国内/受限网络务必先测试优选入口 IP 并传入 `--resolve-ip <IP>`（实测比默认 DNS 快数十倍，且不改系统 `hosts`）。
+   - 远程 SSH 跑长任务请使用 `setsid ... --cf-token-file <path> < /dev/null > drill.log 2>&1 &`，不要用 `nohup` 或 `--cf-token-stdin`。
 3. **异步 `stage` + `pull`（Colab + rclone 路线）**：
    ```bash
    python3 scripts/drill.py stage \

@@ -10,6 +10,8 @@ secrets/
 token.json
 *_token.json
 .dev.vars
+# Real worker deployment config (contains private custom domain); commit wrangler.jsonc.example only
+relays/cf-worker/wrangler.jsonc
 
 # Machine-local, runtime outputs, and build artifacts
 .local/

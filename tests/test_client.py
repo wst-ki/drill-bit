@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -148,6 +149,46 @@ class ClientEngineTests(unittest.TestCase):
                 else:
                     resp = client.request(f"{base}/big.bin", max_bytes=1024)
                     self.assertNotEqual(resp.rc, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_low_speed_stall_guard_curl_and_stdlib(self):
+        class StallHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-1023/1024")
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+                try:
+                    self.wfile.flush()
+                    time.sleep(3.0)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StallHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/stall.bin"
+        try:
+            for engine in ("curl", "stdlib"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / f"part_{engine}.bin"
+                    client = HttpClient(
+                        allow_http=True,
+                        engine=engine,
+                        timeout=10,
+                        low_speed_limit=1024,
+                        low_speed_time=1,
+                    )
+                    started = time.monotonic()
+                    resp = client.request(url, target=out, byte_range="0-1023", max_bytes=1024)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(resp.rc, 28)
+                    self.assertLess(elapsed, 2.8)
         finally:
             srv.shutdown()
             srv.server_close()

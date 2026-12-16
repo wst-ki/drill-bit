@@ -76,13 +76,19 @@ class HttpClient:
         *,
         resolve_ip: str | None = None,
         timeout: int = 300,
+        low_speed_limit: int = 1024,
+        low_speed_time: int = 30,
         ca_file: Path | None = None,
         allow_http: bool = False,
         engine: str = "auto",
     ) -> None:
         if timeout <= 0:
             raise DownloadError("timeout 必须大于 0")
+        if low_speed_limit < 0 or low_speed_time < 0:
+            raise DownloadError("low_speed_limit 与 low_speed_time 不得为负数")
         self.timeout = timeout
+        self.low_speed_limit = low_speed_limit
+        self.low_speed_time = low_speed_time
         self.ca_file = ca_file.expanduser() if ca_file else None
         if self.ca_file and not self.ca_file.is_file():
             raise DownloadError(f"CA 证书文件不存在: {self.ca_file}")
@@ -161,6 +167,11 @@ class HttpClient:
             "silent",
             "show-error",
         ]
+        if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
+            config += [
+                f"speed-limit = {self.low_speed_limit}",
+                f"speed-time = {self.low_speed_time}",
+            ]
         if self.resolve_ip and parsed.hostname:
             port = parsed.port or (80 if parsed.scheme == "http" else 443)
             config.append("resolve = " + _quoted(f"{parsed.hostname}:{port}:{self.resolve_ip}"))
@@ -193,13 +204,17 @@ class HttpClient:
                 "dump-header = " + _quoted(header_file),
                 'write-out = "%{http_code}"',
             ]
-            proc = subprocess.run(
-                ["curl", "-q", "--noproxy", "*", "--proto", proto, "--config", "-"],
-                input="\n".join(config),
-                text=True,
-                capture_output=True,
-                env=env,
-            )
+            try:
+                proc = subprocess.run(
+                    ["curl", "-q", "--noproxy", "*", "--proto", proto, "--config", "-"],
+                    input="\n".join(config),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=self.timeout + 30,
+                )
+            except subprocess.TimeoutExpired:
+                return HttpResponse(rc=28, status=0, headers={}, data=None)
             status = int(proc.stdout) if proc.stdout.strip().isdigit() else 0
             parsed_headers = _parse_header_dump(header_file)
             rc = 0 if (probe_mode and status == 200 and proc.returncode == 63) else proc.returncode
@@ -244,19 +259,25 @@ class HttpClient:
                 cafile=str(self.ca_file) if self.ca_file else None
             )
 
+        sock_timeout = (
+            min(self.timeout, max(1, self.low_speed_time))
+            if (not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0)
+            else self.timeout
+        )
+        deadline = time.monotonic() + self.timeout
         conn: http.client.HTTPConnection | None = None
         try:
             if parsed.scheme == "https":
                 conn = _SNIHTTPSConnection(
                     connect_host,
                     port=port,
-                    timeout=self.timeout,
+                    timeout=sock_timeout,
                     context=ssl_ctx,
                     sni_hostname=host,
                 )
                 req_headers.setdefault("Host", parsed.netloc)
             else:
-                conn = http.client.HTTPConnection(connect_host, port=port, timeout=self.timeout)
+                conn = http.client.HTTPConnection(connect_host, port=port, timeout=sock_timeout)
                 req_headers.setdefault("Host", parsed.netloc)
 
             conn.request(method, path_with_query, body=body_bytes, headers=req_headers)
@@ -269,32 +290,49 @@ class HttpClient:
                 raise DownloadError(f"响应长度 {cl_raw} 超过上限 {max_bytes}")
 
             total = 0
+            window_bytes = 0
+            window_started = time.monotonic()
             chunks: list[bytes] = []
+
+            def _read_bounded() -> bytes:
+                nonlocal total, window_bytes, window_started
+                if time.monotonic() > deadline:
+                    raise TimeoutError("request deadline exceeded")
+                buf = resp.read(256 * 1024)
+                if not buf:
+                    return b""
+                total += len(buf)
+                if total > max_bytes:
+                    raise DownloadError(f"响应字节数超过上限 {max_bytes}")
+                if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
+                    window_bytes += len(buf)
+                    elapsed_win = time.monotonic() - window_started
+                    if elapsed_win >= self.low_speed_time:
+                        if window_bytes / elapsed_win < self.low_speed_limit:
+                            raise TimeoutError("low speed stall detected")
+                        window_bytes = 0
+                        window_started = time.monotonic()
+                return buf
+
             if target is not None:
                 with Path(target).open("wb") as handle:
                     while True:
-                        buf = resp.read(256 * 1024)
+                        buf = _read_bounded()
                         if not buf:
                             break
-                        total += len(buf)
-                        if total > max_bytes:
-                            raise DownloadError(f"响应字节数超过上限 {max_bytes}")
                         handle.write(buf)
                 return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None)
 
             while True:
-                buf = resp.read(256 * 1024)
+                buf = _read_bounded()
                 if not buf:
                     break
-                total += len(buf)
-                if total > max_bytes:
-                    raise DownloadError(f"响应字节数超过上限 {max_bytes}")
                 chunks.append(buf)
             return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=b"".join(chunks))
         except DownloadError:
             raise
         except (OSError, TimeoutError, socket.error, http.client.HTTPException, ssl.SSLError):
-            return HttpResponse(rc=7, status=0, headers={}, data=None)
+            return HttpResponse(rc=28, status=0, headers={}, data=None)
         finally:
             if conn is not None:
                 try:
@@ -502,6 +540,10 @@ def run_chunked_download(
                 except _RetryablePartError as exc:
                     if attempt == retries or stop.wait(min(2 ** (attempt + 1), 8)):
                         raise DownloadError(str(exc)) from exc
+                    print(
+                        f"分块 {index + 1}/{len(ranges)} 重试（{attempt + 1}/{retries}）: {exc}",
+                        flush=True,
+                    )
                     continue
 
                 if not pending.is_file() or pending.stat().st_size != count:
