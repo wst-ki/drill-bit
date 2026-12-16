@@ -1,52 +1,121 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="drill-bit scientific drill logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="drill-bit constructivist scientific drill logo">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B132B"/>
-      <stop offset="100%" stop-color="#1C2541"/>
+    <!-- Abyssal Prussian blue backdrop -->
+    <radialGradient id="abyss-bg" cx="72%" cy="22%" r="88%">
+      <stop offset="0%" stop-color="#134863" />
+      <stop offset="52%" stop-color="#072133" />
+      <stop offset="100%" stop-color="#030e18" />
+    </radialGradient>
+
+    <!-- Cool-to-deep ocean body gradient for drill shaft -->
+    <linearGradient id="drill-steel" x1="15%" y1="10%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#e2f4f8" />
+      <stop offset="46%" stop-color="#35a3bf" />
+      <stop offset="100%" stop-color="#0d445f" />
     </linearGradient>
-    <linearGradient id="drillBody" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#94A3B8"/>
-      <stop offset="45%" stop-color="#F8FAFC"/>
-      <stop offset="100%" stop-color="#64748B"/>
+
+    <!-- Champagne-gold to aqua rim highlight -->
+    <linearGradient id="champagne-rim" x1="12%" y1="12%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#f6dca3" />
+      <stop offset="52%" stop-color="#76dfef" />
+      <stop offset="100%" stop-color="#eab96c" />
     </linearGradient>
-    <linearGradient id="fluteCyan" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#0284C7"/>
+
+    <!-- Warm champagne flute face -->
+    <linearGradient id="flute-warm" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f6dca3" />
+      <stop offset="100%" stop-color="#eab96c" />
     </linearGradient>
-    <linearGradient id="strataTeal" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.25"/>
-      <stop offset="50%" stop-color="#2DD4BF" stop-opacity="0.9"/>
-      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.25"/>
+
+    <!-- Frosted deep-sea constructivist foreground wedge -->
+    <linearGradient id="front-wedge" x1="16%" y1="100%" x2="100%" y2="42%">
+      <stop offset="0%" stop-color="#1b5470" stop-opacity="0.90" />
+      <stop offset="100%" stop-color="#0a2538" stop-opacity="0.96" />
     </linearGradient>
+
+    <clipPath id="badge-frame">
+      <rect x="4" y="4" width="248" height="248" rx="54" />
+    </clipPath>
+    <clipPath id="sphere-clip">
+      <circle cx="122" cy="166" r="46" />
+    </clipPath>
   </defs>
 
-  <!-- Rounded dark slate badge -->
-  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bgGrad)" stroke="#334155" stroke-width="4"/>
+  <g clip-path="url(#badge-frame)">
+    <!-- 1. Deep ocean void & quiet right-side cartographic drafting lines -->
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="url(#abyss-bg)" />
+    <g stroke="#70dff0" stroke-opacity="0.11" stroke-width="1">
+      <line x1="192" y1="4" x2="192" y2="252" />
+      <line x1="4" y1="96" x2="252" y2="96" />
+    </g>
 
-  <!-- Subtle scientific coordinate reticle -->
-  <circle cx="128" cy="128" r="88" fill="none" stroke="#38BDF8" stroke-opacity="0.18" stroke-width="1.5" stroke-dasharray="6 6"/>
-  <line x1="36" y1="128" x2="54" y2="128" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round"/>
-  <line x1="202" y1="128" x2="220" y2="128" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round"/>
+    <!-- 2. Background constructivist diagonal ribbons -->
+    <polygon points="24,252 252,72 252,118 84,252" fill="#46b8cf" fill-opacity="0.16" />
+    <polygon points="154,4 252,4 176,134 122,134" fill="#70dff0" fill-opacity="0.12" />
 
-  <!-- Remote-sensing / data strata layers being pierced at bottom -->
-  <path d="M48 186 Q88 178 128 186 T208 186" fill="none" stroke="url(#strataTeal)" stroke-width="4" stroke-linecap="round"/>
-  <path d="M60 202 Q94 195 128 202 T196 202" fill="none" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round"/>
-  <path d="M76 216 Q102 211 128 216 T180 216" fill="none" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="2.5" stroke-linecap="round"/>
+    <!-- 3. Eccentric champagne-gold arc & restrained parallel rule -->
+    <path
+      d="M 48 184 A 96 96 0 0 1 154 30"
+      fill="none"
+      stroke="#efd29c"
+      stroke-width="2.8"
+      stroke-linecap="round"
+      stroke-opacity="0.80"
+    />
+    <line x1="194" y1="68" x2="226" y2="43" stroke="#efd29c" stroke-width="1.8" stroke-opacity="0.58" stroke-linecap="round" />
 
-  <!-- Drill chuck / collar -->
-  <rect x="104" y="36" width="48" height="22" rx="6" fill="#475569" stroke="#CBD5E1" stroke-width="2"/>
-  <rect x="96" y="58" width="64" height="14" rx="4" fill="#334155" stroke="#94A3B8" stroke-width="2"/>
+    <!-- Counterweight cyan node in upper-left calm space -->
+    <circle cx="50" cy="76" r="5.5" fill="#72e4f2" />
+    <circle cx="50" cy="76" r="10.5" fill="none" stroke="#72e4f2" stroke-opacity="0.30" stroke-width="1.5" />
 
-  <!-- Drill bit body + tapered tip -->
-  <path d="M106 72 L150 72 L150 156 L128 198 L106 156 Z" fill="url(#drillBody)" stroke="#1E293B" stroke-width="2"/>
+    <!-- 4. Target telemetry / remote-sensing dot matrix sphere -->
+    <circle cx="122" cy="166" r="46" fill="#051c2d" />
+    <g clip-path="url(#sphere-clip)" fill="#f5e6c8" fill-opacity="0.86">
+      <circle cx="96" cy="140" r="2.5" />
+      <circle cx="106" cy="138" r="2.6" />
+      <circle cx="116" cy="140" r="2.4" />
+      <circle cx="92" cy="150" r="2.6" />
+      <circle cx="102" cy="150" r="2.7" />
+      <circle cx="138" cy="144" r="2.5" />
+      <circle cx="148" cy="148" r="2.6" />
+      <circle cx="142" cy="156" r="2.7" />
+      <circle cx="152" cy="160" r="2.5" />
+      <circle cx="138" cy="168" r="2.6" />
+      <circle cx="108" cy="174" r="2.5" />
+      <circle cx="118" cy="178" r="2.4" />
+    </g>
+    <circle cx="122" cy="166" r="46" fill="none" stroke="url(#champagne-rim)" stroke-width="2.6" />
 
-  <!-- Helical cutting flutes -->
-  <path d="M106 84 L150 100 L150 116 L106 100 Z" fill="url(#fluteCyan)"/>
-  <path d="M106 112 L150 128 L150 144 L106 128 Z" fill="url(#fluteCyan)"/>
-  <path d="M106 140 L150 156 L142 171 L106 156 Z" fill="url(#fluteCyan)"/>
+    <!-- 5. Diagonal Constructivist Scientific Drill Bit piercing into the sphere -->
+    <g transform="translate(148 112) rotate(36) translate(-128 -122)">
+      <!-- Chuck & stepped collar -->
+      <rect x="110" y="24" width="36" height="18" rx="3" fill="#0d445f" stroke="#76dfef" stroke-width="2" />
+      <polygon points="100,46 156,46 150,59 106,59" fill="#1b5470" stroke="#f0cd8f" stroke-width="2" />
 
-  <!-- Highlight edge & breakthrough spark -->
-  <line x1="128" y1="72" x2="128" y2="196" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2"/>
-  <circle cx="128" cy="198" r="5" fill="#2DD4BF"/>
-  <circle cx="128" cy="198" r="10" fill="#2DD4BF" fill-opacity="0.25"/>
+      <!-- Main tapered drill shaft -->
+      <polygon points="108,61 148,61 144,148 128,190 112,148" fill="url(#drill-steel)" stroke="#030e18" stroke-width="2" />
+
+      <!-- Constructivist helical cutting flutes -->
+      <polygon points="108,69 148,87 147,102 109,84" fill="#072133" />
+      <polygon points="108,69 148,87 148,82 108,64" fill="url(#flute-warm)" />
+
+      <polygon points="109,100 147,118 146,133 110,115" fill="#072133" />
+      <polygon points="109,100 147,118 147,113 109,95" fill="url(#flute-warm)" />
+
+      <polygon points="111,131 145,147 137,164 113,148" fill="#072133" />
+      <polygon points="111,131 145,147 145,142 111,126" fill="url(#flute-warm)" />
+
+      <!-- Axial spine & piercing spark right inside the sphere -->
+      <line x1="128" y1="61" x2="128" y2="187" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2" />
+      <circle cx="128" cy="190" r="5" fill="#f6dca3" />
+      <circle cx="128" cy="190" r="10.5" fill="#72e4f2" fill-opacity="0.34" />
+    </g>
+
+    <!-- 6. Foreground frosted constructivist triangle wedge + warm champagne edge -->
+    <polygon points="58,252 252,132 252,252" fill="url(#front-wedge)" />
+    <line x1="58" y1="252" x2="252" y2="132" stroke="#f0cd8f" stroke-width="3" stroke-opacity="0.92" />
+
+    <!-- Subtle inner border matching rounded badge -->
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="none" stroke="#46b8cf" stroke-opacity="0.28" stroke-width="2" />
+  </g>
 </svg>
