@@ -1,0 +1,194 @@
+"""Source layer: URL validation, batch manifest loading, and auth header building."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+from urllib.parse import urlsplit
+
+from .config import ConfigError, read_secret
+
+
+class SourceError(Exception):
+    """Raised when a download target or source specification is invalid."""
+
+
+@dataclass(frozen=True)
+class SourceTarget:
+    """Single downloadable target supplied by the user."""
+
+    kind: str  # "http" | "openlist"
+    source: str  # HTTPS URL or absolute OpenList path
+    output_name: str | None = None
+    expected_size: int | None = None
+    expected_sha256: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+def validate_url(url: str, *, allow_http: bool = False, label: str = "URL") -> str:
+    """Validate that url uses HTTPS (or HTTP when explicitly permitted) without embedded credentials."""
+    parsed = urlsplit(url.strip())
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        scheme_hint = "HTTP(S)" if allow_http else "HTTPS"
+        raise SourceError(f"{label} 必须是有效的 {scheme_hint} 地址")
+    if parsed.username or parsed.password:
+        raise SourceError(f"{label} 不得在 URL 中内嵌用户名或密码")
+    return url.strip()
+
+
+def validate_base_origin(base_url: str, *, allow_http: bool = False, label: str = "base-url") -> str:
+    """Validate a base origin URL (no path, query, fragment, or userinfo)."""
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        scheme_hint = "HTTP(S)" if allow_http else "HTTPS"
+        raise SourceError(f"{label} 必须是有效的 {scheme_hint} 域名")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise SourceError(f"{label} 必须是无凭据、无路径与查询参数的根域名")
+    return cleaned
+
+
+def infer_output_name(source: str) -> str:
+    """Derive a safe local filename from an HTTP URL or OpenList path."""
+    if source.startswith("/"):
+        name = Path(source).name
+    else:
+        parsed = urlsplit(source)
+        name = Path(parsed.path).name
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise SourceError(f"无法从来源推断安全的文件名，请显式指定输出路径: {source}")
+    return name
+
+
+def build_upstream_headers(
+    *,
+    bearer_file: Path | None = None,
+    bearer_env: str | None = None,
+    cookie_file: Path | None = None,
+    extra_headers: Iterable[str] = (),
+) -> dict[str, str]:
+    """Assemble upstream authentication headers from files/env without echoing secrets."""
+    headers: dict[str, str] = {}
+    try:
+        token = read_secret(
+            file_path=bearer_file,
+            env_name=bearer_env,
+            required=False,
+            label="源站 Bearer Token",
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        cookie = read_secret(
+            file_path=cookie_file,
+            required=False,
+            label="源站 Cookie",
+        )
+        if cookie:
+            headers["Cookie"] = cookie
+    except ConfigError as exc:
+        raise SourceError(str(exc)) from exc
+
+    for raw in extra_headers:
+        if ":" not in raw:
+            raise SourceError("自定义请求头格式须为 'Name: Value'")
+        key, val = raw.split(":", 1)
+        key_clean = key.strip()
+        val_clean = val.strip()
+        if not key_clean or "\n" in val_clean or "\r" in val_clean:
+            raise SourceError("自定义请求头包含非法字符")
+        headers[key_clean] = val_clean
+    return headers
+
+
+def load_targets(
+    *,
+    target: str | None = None,
+    list_file: Path | None = None,
+    allow_http: bool = False,
+    headers: dict[str, str] | None = None,
+) -> list[SourceTarget]:
+    """Load one target or a batch list (.txt/.urls or JSON manifest)."""
+    if bool(target) == bool(list_file):
+        raise SourceError("请二选一提供单个目标（URL 或 OpenList 路径）或批量清单文件")
+    hdrs = dict(headers or {})
+    if target is not None:
+        return [_parse_single_target(target, allow_http=allow_http, headers=hdrs)]
+
+    assert list_file is not None
+    expanded = list_file.expanduser()
+    if not expanded.is_file():
+        raise SourceError(f"清单文件不存在: {expanded}")
+    raw_text = expanded.read_text(encoding="utf-8")
+    stripped = raw_text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return _parse_json_manifest(raw_text, allow_http=allow_http, headers=hdrs)
+
+    targets: list[SourceTarget] = []
+    for line in raw_text.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        targets.append(_parse_single_target(item, allow_http=allow_http, headers=hdrs))
+    if not targets:
+        raise SourceError(f"清单文件为空: {expanded}")
+    return targets
+
+
+def _parse_single_target(raw: str, *, allow_http: bool, headers: dict[str, str]) -> SourceTarget:
+    item = raw.strip()
+    if item.startswith("/"):
+        return SourceTarget(kind="openlist", source=item, output_name=infer_output_name(item), headers=headers)
+    url = validate_url(item, allow_http=allow_http)
+    return SourceTarget(kind="http", source=url, output_name=infer_output_name(url), headers=headers)
+
+
+def _parse_json_manifest(raw_text: str, *, allow_http: bool, headers: dict[str, str]) -> list[SourceTarget]:
+    try:
+        payload = json.loads(raw_text)
+    except ValueError as exc:
+        raise SourceError("JSON 清单解析失败") from exc
+    items = payload.get("items") if isinstance(payload, dict) else payload
+    if not isinstance(items, list) or not items:
+        raise SourceError("JSON 清单必须包含非空 items 列表")
+
+    targets: list[SourceTarget] = []
+    for entry in items:
+        if isinstance(entry, str):
+            targets.append(_parse_single_target(entry, allow_http=allow_http, headers=headers))
+            continue
+        if not isinstance(entry, dict):
+            raise SourceError("JSON 清单元素必须是字符串或对象")
+        staged_path = entry.get("staged_path")
+        src_url = entry.get("url") or entry.get("source_url")
+        if staged_path and str(staged_path).startswith("/"):
+            kind = "openlist"
+            src = str(staged_path)
+        elif src_url:
+            kind = "http"
+            src = validate_url(str(src_url), allow_http=allow_http)
+        else:
+            raise SourceError("JSON 清单条目缺少 url / source_url / staged_path")
+        out_name = entry.get("output_name") or entry.get("output")
+        if out_name is not None:
+            out_name = Path(str(out_name)).name
+        else:
+            out_name = infer_output_name(src)
+        size = entry.get("size")
+        if size is not None and (not isinstance(size, int) or size < 0):
+            raise SourceError("清单条目的 size 必须是非负整数")
+        sha = entry.get("sha256")
+        targets.append(
+            SourceTarget(
+                kind=kind,
+                source=src,
+                output_name=out_name,
+                expected_size=size,
+                expected_sha256=str(sha) if sha else None,
+                headers=headers,
+            )
+        )
+    return targets

@@ -1,0 +1,133 @@
+"""Direct pass-through relay (baseline without intermediate hops)."""
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+import time
+from pathlib import Path
+
+from ..client import (
+    DownloadError,
+    HttpClient,
+    fetch_http_range_part,
+    probe_http_range,
+    run_chunked_download,
+)
+from ..source import SourceTarget
+from .base import ProbeInfo, RelayAdapter
+
+
+def download_single_stream(
+    http_client: HttpClient,
+    url: str,
+    output: Path,
+    *,
+    expected_size: int | None,
+    expected_sha256: str | None = None,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = 8 * 1024 * 1024 * 1024,
+) -> dict:
+    """Fallback single-request streaming download when upstream does not support HTTP 206 Range."""
+    started = time.monotonic()
+    dest = Path(output).absolute()
+    if dest.exists() or dest.is_symlink():
+        raise DownloadError(f"目标已存在，拒绝覆盖: {dest}")
+    if not dest.parent.is_dir():
+        raise DownloadError(f"目标父目录不存在: {dest.parent}")
+
+    bound = expected_size if (expected_size and expected_size > 0) else max_bytes
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.single-", dir=dest.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        resp = http_client.request(url, target=tmp_path, headers=headers, max_bytes=bound)
+        if resp.rc != 0 or resp.status not in (200, 206):
+            raise DownloadError(f"直连下载失败：HTTP {resp.status}，code {resp.rc}")
+        actual_size = tmp_path.stat().st_size
+        if expected_size is not None and actual_size != expected_size:
+            raise DownloadError(f"下载大小不符：期望 {expected_size}，实际 {actual_size}")
+        h = hashlib.sha256()
+        with tmp_path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(block)
+        actual_sha = h.hexdigest()
+        if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
+            raise DownloadError(f"SHA-256 校验失败：期望 {expected_sha256}，实际 {actual_sha}")
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    elapsed = time.monotonic() - started
+    return {
+        "output": str(dest),
+        "bytes": actual_size,
+        "size_MB": round(actual_size / 1_000_000, 6),
+        "sha256": actual_sha,
+        "expected_sha256_verified": bool(expected_sha256),
+        "seconds_this_run": round(elapsed, 3),
+        "concurrency": 1,
+        "chunk_mib": None,
+        "new_completed_bytes": actual_size,
+        "resumed_bytes": 0,
+        "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
+        "mode": "single-stream",
+    }
+
+
+class DirectRelay(RelayAdapter):
+    name = "direct"
+
+    def __init__(self, http_client: HttpClient) -> None:
+        self.http = http_client
+
+    def probe(self, target: SourceTarget) -> ProbeInfo:
+        if target.kind != "http":
+            raise DownloadError("direct 模块仅支持 HTTP(S) URL")
+        size, ranged = probe_http_range(self.http, target.source, headers=target.headers)
+        return ProbeInfo(relay=self.name, target=target.source, size=size, ranged=ranged)
+
+    def pull(
+        self,
+        target: SourceTarget,
+        output: Path,
+        *,
+        chunk_mib: int = 128,
+        concurrency: int = 4,
+        retries: int = 2,
+    ) -> dict:
+        if target.kind != "http":
+            raise DownloadError("direct 模块仅支持 HTTP(S) URL")
+        size, ranged = probe_http_range(self.http, target.source, headers=target.headers)
+        if target.expected_size is not None and target.expected_size != size:
+            raise DownloadError(f"源大小与清单不一致：清单 {target.expected_size}，实际 {size}")
+        if not ranged:
+            return download_single_stream(
+                self.http,
+                target.source,
+                output,
+                expected_size=size,
+                expected_sha256=target.expected_sha256,
+                headers=target.headers,
+            )
+
+        identity = {"relay": self.name, "url": target.source, "size": size}
+        return run_chunked_download(
+            output=output,
+            total_size=size,
+            identity=identity,
+            fetch_part=lambda _idx, start, end, count, part_path: fetch_http_range_part(
+                self.http,
+                target.source,
+                start=start,
+                end=end,
+                count=count,
+                total_size=size,
+                target=part_path,
+                headers=target.headers,
+            ),
+            chunk_mib=chunk_mib,
+            concurrency=concurrency,
+            retries=retries,
+            expected_sha256=target.expected_sha256,
+        )

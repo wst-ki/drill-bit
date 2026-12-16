@@ -1,0 +1,2 @@
+# Copy to .dev.vars for local `wrangler dev` (never commit .dev.vars)
+TRANSIT_TOKEN=replace-with-long-random-token

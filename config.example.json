@@ -1,0 +1,31 @@
+{
+  "default_relay": "cf-r2",
+  "chunk_mib": 128,
+  "concurrency": 4,
+  "max_r2_inflight_gib": 5.0,
+  "retries": 2,
+  "timeout_seconds": 300,
+  "relays": {
+    "cf-r2": {
+      "worker_url": "https://your-worker.example.com",
+      "token_env": "DRILL_CF_TOKEN",
+      "resolve_ip": null
+    },
+    "cf-proxy": {
+      "worker_url": "https://your-worker.example.com",
+      "token_env": "DRILL_CF_TOKEN",
+      "resolve_ip": null
+    },
+    "openlist": {
+      "base_url": "https://your-openlist.example.com",
+      "username": "admin",
+      "password_file": "~/.config/drill-bit/openlist.pass",
+      "resolve_ip": null
+    },
+    "colab-rclone": {
+      "rclone_remote": "onedrive:remote-sensing-staging",
+      "pull_via": "openlist",
+      "openlist_prefix": "/onedrive/remote-sensing-staging"
+    }
+  }
+}

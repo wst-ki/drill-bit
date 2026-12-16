@@ -4,7 +4,7 @@ Project instructions for coding agents working in this repository. `CLAUDE.md` i
 
 ## Project Overview
 
-`drill-bit`（钻头）是一个模块化的大规模科研与遥感数据获取框架及 Agent Skill，旨在帮助不同基础设施条件的用户（仅本机、持有免费 Cloudflare 账号、拥有网盘/Colab、或自备轻量云端节点）通过统一的流程高效、断点续传地获取海外公开或授权数据源。
+`drill-bit`（钻头）是一个模块化的大规模科研与遥感数据获取框架及独立 Agent Skill（`SKILL.md`），采用三层分层架构（`数据源层 Source → 中转站层 Relay → 用户端层 Client`）与两阶段契约（`stage` 可选准备 + `pull` 统一拉取）。
 
 ## Repository & Privacy Hygiene (Public Repo)
 
@@ -12,4 +12,15 @@ This repository (`wst-ki/drill-bit`) is **PUBLIC**.
 
 - Personal notes, internal plans, and private discussions belong strictly in gitignored directories (`private/`, `plan/`, `plans/`, `docs/讨论/`, `docs/对话/`, `docs/参考文献/`, and `docs/README.md`).
 - **Never** commit credentials, tokens, `.dev.vars`, `.env`, private domains, personal hostnames/IPs, or machine-specific paths into tracked files.
-- All example configs and documentation must use generic placeholders (e.g., `https://your-worker.example.com`, `<TOKEN>`) rather than real personal endpoints.
+- All example configs and documentation must use generic placeholders (`https://your-worker.example.com`, `https://your-openlist.example.com`, `<TRANSIT_TOKEN>`).
+- Keep git commits under a GitHub noreply email (`@users.noreply.github.com`).
+
+## Development & Verification Conventions
+
+- **Zero third-party Python dependencies**: Keep `dependencies = []` in `pyproject.toml` (Python 3.9+ standard library; prefer `curl >= 8.4.0` with stdlib HTTP fallback).
+- **Cloudflare Worker template (`relays/cf-worker/`)**: Keep constant-time Bearer token validation, private/loopback SSRF blocking, streaming `ReadableStream` transfers (no unbounded buffering), and `observability` enabled.
+- **Tests & Hygiene Check**: Run both before committing or pushing:
+  ```bash
+  uv run python -m unittest discover -s tests -v
+  uv run python scripts/check_public_hygiene.py --check-git-identity
+  ```

@@ -1,5 +1,141 @@
-# drill-bit (钻头)
+# drill-bit（钻头）
 
-> 面向不同基础资源条件的模块化大规模遥感与科研数据获取框架（基于 Cloudflare / R2 / OpenList / Colab 等可组合传输模块）。
+> 面向国内科研与遥感用户的模块化大规模数据获取框架与 Agent Skill：无需传统 VPN，自由组合 **Cloudflare Workers / R2**、**自定义域名**、**OpenList** 与 **Colab + rclone**，用统一流程实现断点续传与校验下载。
 
-Status: 初始化与架构设计中（架构定稿后补充安装、模块说明与快速开始）。
+## 为什么需要 drill-bit
+
+国内研究环境直接从海外公开数据源（或已授权科研归档）下载 GB/TB 级遥感影像与数据集时，常遇到单连接限速、跨国断流或各用户手头基础设施不一致的问题：
+- 有的用户只有一个免费 Cloudflare 账号和域名（甚至未开通需要绑卡的 R2）；
+- 有的用户已经搭好了 OpenList 或拥有 OneDrive / Google Drive + Colab；
+- 有的用户希望用 AI Agent（Claude Code / Codex / OpenCode / Antigravity）按统一规范批量拉取。
+
+`drill-bit` 将流程拆成 **数据源层 → 中转站层 → 用户端层**，屏蔽底层差异，让不同条件的用户共用同一套探测、拉取、断点续传与 SHA-256 核验契约。
+
+## 三层模块化架构
+
+```text
+  [数据源层 Source]        [中转站层 Relay (可切换/两阶段)]        [用户端层 Client]
+  HTTP(S) 直链       ──┬─► cf-r2      (128 MiB/块, 峰值<=5 GiB, 即删) ──┐
+  URL 批量清单       ──┼─► cf-proxy   (Worker Range 透传, 零 R2)      ──┼─► 本地并发落盘
+  带鉴权源(Token/Cookie)─┼─► openlist (签名 /api/p/ 分块)             ──┤   断点续传 .drill-parts
+  OpenList 挂载路径   ──┴─► colab-rclone (stage 写入网盘 → pull 拉回) ──┘   SHA-256 & 大小校验
+```
+
+### 面向不同资源的选型指南
+
+| 你的可用资源 | 选用模块 | 说明 |
+|---|---|---|
+| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`**（CF 默认） | 128 MiB 分块滑动窗口，**R2 峰值驻留默认 ≤ 5 GiB**，消费一块立即 `DELETE` 一块，不爆 10 GB 免费层 |
+| 免费 CF 账号 + 可托管域名（未开 R2） | **`cf-proxy`** | 仅用 Worker 做流式 Range 透传，不需要开通 R2 或绑定支付方式 |
+| Colab + OneDrive / Google Drive | **`colab-rclone`** + **`openlist`** | 先跑 `stage` 在 Colab 用 `rclone` 把数据写入网盘，再由本地 `pull` 经 OpenList + CF 域名拉回 |
+| 已有 OpenList 实例 | **`openlist`** | 兼容 OpenList `/api/fs/get`、`/api/fs/list` 与同源签名直链分块下载 |
+| 源站本就高速 / 海外主机 | **`direct`** | 无中转直连，保留并发分块、锁保护、断点续传与 SHA-256 校验 |
+
+> **关于 Cloudflare 域名要求**：由于 `*.workers.dev` 与 `*.r2.dev` 在国内多数网络环境下不可直连或稳定性较差，走 CF 路线通常只需准备 **1 个可由 Cloudflare DNS 完整托管（位于公共后缀列表 PSL 内、可修改 NS）的自有域名或合规免费二级域名**。
+
+## 目录结构
+
+```text
+drill-bit/
+├── SKILL.md                    # 独立 Agent Skill 入口说明
+├── drill_bit/                  # 零第三方依赖 Python 模块化包
+│   ├── cli.py                  # probe / stage / pull / inspect / list / verify / init-config
+│   ├── client.py               # curl 8.4+（优先）与标准库 fallback、跨平台锁、断点续传、SHA-256
+│   ├── source.py               # URL / 批量清单解析与鉴权头装配
+│   ├── manifest.py             # stage ↔ pull 统一清单契约
+│   └── relays/                 # direct / cf_proxy / cf_r2 / openlist / colab_rclone
+├── relays/
+│   ├── cf-worker/              # 可一键部署的 Cloudflare Worker + R2 模板
+│   └── colab-rclone/           # Colab + rclone 标准化 stage 脚本与说明
+├── scripts/
+│   ├── drill.py                # 零安装单命令启动器
+│   └── check_public_hygiene.py # 公开仓脱敏与密钥检查守卫
+└── tests/                      # 离线单元测试（不依赖外网即可验证）
+```
+
+## 快速开始
+
+### 1. 环境要求
+- **Python 3.9+**（零第三方 Python 依赖，支持直接运行或通过 `uv run` 安装 `drill` 命令）。
+- 推荐 **curl 8.4.0+**（支持 `--max-filesize` 流式上限保护；若环境缺少新版 curl，会自动回退到内置 Python 标准库 HTTP 引擎）。
+- 仅在使用 `colab-rclone` 本地直拉时按需安装 `rclone`。
+
+### 2. 部署 Cloudflare Worker 中转站（可选，走 `cf-r2` / `cf-proxy` 时需要）
+
+进入 [relays/cf-worker](relays/cf-worker)：
+```bash
+cp wrangler.jsonc.example wrangler.jsonc
+# 1) 在 wrangler.jsonc 中将 your-worker.example.com 改为你托管在 Cloudflare 的域名
+# 2) 创建 R2 桶（建议同时在 CF 控制台为该桶配置 1 天自动过期生命周期规则作兜底）
+npx wrangler r2 bucket create drill-bit-transit
+# 3) 部署并注入访问令牌（不要把令牌写入配置文件）
+npx wrangler deploy
+npx wrangler secret put TRANSIT_TOKEN
+```
+
+### 3. 本地使用示例
+
+**初始化本地配置（可选）：**
+```bash
+python3 scripts/drill.py init-config
+```
+
+**探测目标并拉取（`cf-r2` 默认 128 MiB 分块、R2 峰值 ≤ 5 GiB）：**
+```bash
+export DRILL_CF_TOKEN="your-long-random-token"
+
+python3 scripts/drill.py probe \
+  --relay cf-r2 \
+  --worker-url https://your-worker.example.com \
+  --target 'https://example.org/remote-sensing/sample.tif'
+
+python3 scripts/drill.py pull \
+  --relay cf-r2 \
+  --worker-url https://your-worker.example.com \
+  --target 'https://example.org/remote-sensing/sample.tif' \
+  --output ./downloads/sample.tif
+```
+
+**上游不支持 HTTP Range 或未开通 R2 时，切换到 `cf-proxy`：**
+```bash
+python3 scripts/drill.py pull \
+  --relay cf-proxy \
+  --worker-url https://your-worker.example.com \
+  --target 'https://example.org/remote-sensing/archive.tar.gz' \
+  --output ./downloads/archive.tar.gz
+```
+
+**Colab + rclone 两阶段中转（详见 [relays/colab-rclone/README.md](relays/colab-rclone/README.md)）：**
+```bash
+# 1) 本机生成 Colab 转存包
+python3 scripts/drill.py stage \
+  --list urls.txt \
+  --rclone-remote onedrive:remote-sensing-staging \
+  --openlist-prefix /onedrive/remote-sensing-staging \
+  --out-dir ./stage-bundle
+
+# 2) 在 Colab 运行 stage-bundle 中的 drill_stage.py 生成 staged_manifest.json
+# 3) 回到本地经 OpenList + CF 域名拉取并校验 SHA-256
+python3 scripts/drill.py pull \
+  --relay openlist \
+  --base-url https://your-openlist.example.com \
+  --password-file ~/.config/drill-bit/openlist.pass \
+  --list staged_manifest.json \
+  --out-dir ./downloads
+```
+
+## 安全与合规声明
+
+- 本项目**不包含任何私人域名、优选 IP、服务器节点、账号或凭据**；`cf-worker` 模板默认启用常量时间 Bearer Token 校验、`ALLOWED_HOSTS` 域名规则与内网/回环/元数据 IP SSRF 拦截。
+- 本工具仅用于**合法公开科研数据集及用户已获得访问授权的数据**传输，使用时请严格遵守各数据源平台、Cloudflare、Google Colab 及云盘服务商的使用条款。
+
+## 开发测试与脱敏自检
+
+```bash
+uv run python -m unittest discover -s tests -v
+uv run python scripts/check_public_hygiene.py --check-git-identity
+```
+
+## License
+
+[MIT](LICENSE)

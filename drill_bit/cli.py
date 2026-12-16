@@ -1,0 +1,430 @@
+"""Unified CLI entrypoint for drill-bit (`probe`, `stage`, `pull`, `inspect`, `list`, `verify`, `init-config`)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from .client import DownloadError, HttpClient, sha256_file
+from .config import (
+    DEFAULT_CHUNK_MIB,
+    DEFAULT_CONCURRENCY,
+    DEFAULT_MAX_R2_INFLIGHT_GIB,
+    DEFAULT_RETRIES,
+    DEFAULT_TIMEOUT_SECONDS,
+    ConfigError,
+    load_json_config,
+    read_secret,
+)
+from .relays import (
+    CfProxyRelay,
+    CfR2Relay,
+    ColabRcloneRelay,
+    DirectRelay,
+    OpenListRelay,
+    RelayAdapter,
+    generate_colab_stage_bundle,
+)
+from .source import SourceError, SourceTarget, build_upstream_headers, load_targets
+
+RELAY_CHOICES = ("cf-r2", "cf-proxy", "openlist", "colab-rclone", "direct")
+
+
+def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, default=None, help="可选 JSON 配置文件路径")
+    parser.add_argument("--relay", choices=RELAY_CHOICES, default=None, help="指定中转模块")
+    parser.add_argument("--resolve-ip", default=None, help="临时固定 CF/服务端入口 IP（保持 TLS/SNI 校验）")
+    parser.add_argument("--ca-file", type=Path, default=None, help="可选可信 CA 证书文件路径")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--engine", choices=("auto", "curl", "stdlib"), default="auto")
+    parser.add_argument("--allow-http", action="store_true", help="仅限本地测试：允许明文 HTTP")
+
+    # CF Worker options
+    parser.add_argument("--worker-url", default=None, help="Cloudflare Worker 自定义域名（如 https://your-worker.example.com）")
+    parser.add_argument("--cf-token-file", type=Path, default=None)
+    parser.add_argument("--cf-token-stdin", action="store_true")
+    parser.add_argument("--cf-token-env", default="DRILL_CF_TOKEN")
+    parser.add_argument("--max-inflight-gib", type=float, default=None, help="cf-r2 峰值 R2 驻留上限（默认 5.0 GiB）")
+
+    # OpenList options
+    parser.add_argument("--base-url", default=None, help="OpenList 实例域名")
+    parser.add_argument("--username", default=None)
+    parser.add_argument("--password-file", type=Path, default=None)
+    parser.add_argument("--token-file", type=Path, default=None)
+    parser.add_argument("--password-stdin", action="store_true")
+    parser.add_argument("--token-stdin", action="store_true")
+    parser.add_argument("--path-password-file", type=Path, default=None)
+
+    # Colab / rclone options
+    parser.add_argument("--rclone-remote", default=None, help="rclone 目标/源路径，如 onedrive:staging")
+
+
+def _add_source_args(parser: argparse.ArgumentParser) -> None:
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--target", default=None, help="单个目标（HTTPS URL 或以 / 开头的 OpenList 路径）")
+    src.add_argument("--list", dest="list_file", type=Path, default=None, help="批量 URL 文本或 JSON 清单文件")
+    parser.add_argument("--upstream-bearer-file", type=Path, default=None, help="上游源站 Bearer Token 文件")
+    parser.add_argument("--upstream-bearer-env", default=None, help="读取上游 Bearer Token 的环境变量名")
+    parser.add_argument("--upstream-cookie-file", type=Path, default=None, help="上游源站 Cookie 文件")
+    parser.add_argument("--upstream-header", action="append", default=[], help="额外上游请求头（可多次指定）")
+
+
+def _build_relay(args: argparse.Namespace, cfg: dict[str, Any], http_client: HttpClient) -> RelayAdapter:
+    relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+    relay_name = args.relay or cfg.get("default_relay") or "cf-r2"
+    rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
+
+    if relay_name == "direct":
+        return DirectRelay(http_client)
+
+    if relay_name in ("cf-r2", "cf-proxy"):
+        worker_url = args.worker_url or os.environ.get("DRILL_CF_WORKER_URL") or rcfg.get("worker_url")
+        if not worker_url:
+            raise ConfigError(f"{relay_name} 需要 --worker-url 或环境变量 DRILL_CF_WORKER_URL")
+        token_env = rcfg.get("token_env") or args.cf_token_env
+        token = read_secret(
+            file_path=args.cf_token_file,
+            use_stdin=args.cf_token_stdin,
+            env_name=token_env,
+            required=True,
+            label="CF Worker TRANSIT_TOKEN",
+        )
+        assert token is not None
+        if relay_name == "cf-proxy":
+            return CfProxyRelay(http_client, worker_url=worker_url, token=token, allow_http=args.allow_http)
+        max_gib = (
+            args.max_inflight_gib
+            if args.max_inflight_gib is not None
+            else float(cfg.get("max_r2_inflight_gib", DEFAULT_MAX_R2_INFLIGHT_GIB))
+        )
+        return CfR2Relay(
+            http_client,
+            worker_url=worker_url,
+            token=token,
+            max_inflight_gib=max_gib,
+            allow_http=args.allow_http,
+        )
+
+    if relay_name == "openlist":
+        base_url = args.base_url or os.environ.get("DRILL_OPENLIST_URL") or rcfg.get("base_url")
+        if not base_url:
+            raise ConfigError("openlist 需要 --base-url 或环境变量 DRILL_OPENLIST_URL")
+        username = args.username or os.environ.get("DRILL_OPENLIST_USER") or rcfg.get("username") or "admin"
+        pass_file = args.password_file or (
+            Path(os.environ["DRILL_OPENLIST_PASS_FILE"])
+            if os.environ.get("DRILL_OPENLIST_PASS_FILE")
+            else (Path(rcfg["password_file"]) if rcfg.get("password_file") else None)
+        )
+        token = read_secret(
+            file_path=args.token_file,
+            use_stdin=args.token_stdin,
+            required=False,
+            label="OpenList Token",
+        )
+        password = None
+        if not token:
+            password = read_secret(
+                file_path=pass_file,
+                use_stdin=args.password_stdin,
+                required=True,
+                label="OpenList 密码",
+            )
+        path_password = (
+            read_secret(
+                file_path=args.path_password_file,
+                required=False,
+                label="OpenList 目录密码",
+            )
+            or ""
+        )
+        return OpenListRelay(
+            http_client,
+            base_url=base_url,
+            username=username,
+            password=password,
+            token=token,
+            path_password=path_password,
+            allow_http=args.allow_http,
+        )
+
+    if relay_name == "colab-rclone":
+        remote = args.rclone_remote or rcfg.get("rclone_remote")
+        if not remote:
+            raise ConfigError("colab-rclone 需要 --rclone-remote（例如 onedrive:staging）")
+        return ColabRcloneRelay(rclone_remote=remote)
+
+    raise ConfigError(f"不支持的中转模块: {relay_name}")
+
+
+def _make_http_client(args: argparse.Namespace, cfg: dict[str, Any]) -> HttpClient:
+    relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+    relay_name = args.relay or cfg.get("default_relay") or "cf-r2"
+    rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
+    resolve_ip = args.resolve_ip or rcfg.get("resolve_ip")
+    return HttpClient(
+        resolve_ip=resolve_ip,
+        timeout=args.timeout,
+        ca_file=args.ca_file,
+        allow_http=args.allow_http,
+        engine=args.engine,
+    )
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    cfg = load_json_config(args.config)
+    http_client = _make_http_client(args, cfg)
+    relay = _build_relay(args, cfg, http_client)
+    headers = build_upstream_headers(
+        bearer_file=args.upstream_bearer_file,
+        bearer_env=args.upstream_bearer_env,
+        cookie_file=args.upstream_cookie_file,
+        extra_headers=args.upstream_header,
+    )
+    targets = load_targets(
+        target=args.target,
+        list_file=args.list_file,
+        allow_http=args.allow_http,
+        headers=headers,
+    )
+    results = []
+    for item in targets:
+        info = relay.probe(item)
+        results.append(
+            {
+                "relay": info.relay,
+                "target": info.target,
+                "size": info.size,
+                "ranged": info.ranged,
+                "note": info.note,
+            }
+        )
+    print(json.dumps(results[0] if len(results) == 1 else {"items": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_stage(args: argparse.Namespace) -> int:
+    cfg = load_json_config(args.config)
+    relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+    rcfg = relays_cfg.get("colab-rclone", {}) if isinstance(relays_cfg.get("colab-rclone"), dict) else {}
+    remote = args.rclone_remote or rcfg.get("rclone_remote")
+    if not remote:
+        raise ConfigError("stage 需要 --rclone-remote（例如 onedrive:remote-sensing-staging）")
+    openlist_prefix = args.openlist_prefix or rcfg.get("openlist_prefix")
+    targets = load_targets(
+        target=args.target,
+        list_file=args.list_file,
+        allow_http=args.allow_http,
+    )
+    summary = generate_colab_stage_bundle(
+        targets,
+        out_dir=args.out_dir,
+        rclone_remote=remote,
+        openlist_prefix=openlist_prefix,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_pull(args: argparse.Namespace) -> int:
+    cfg = load_json_config(args.config)
+    http_client = _make_http_client(args, cfg)
+    relay = _build_relay(args, cfg, http_client)
+    chunk_mib = args.chunk_mib if args.chunk_mib is not None else int(cfg.get("chunk_mib", DEFAULT_CHUNK_MIB))
+    concurrency = (
+        args.concurrency if args.concurrency is not None else int(cfg.get("concurrency", DEFAULT_CONCURRENCY))
+    )
+    retries = args.retries if args.retries is not None else int(cfg.get("retries", DEFAULT_RETRIES))
+
+    headers = build_upstream_headers(
+        bearer_file=args.upstream_bearer_file,
+        bearer_env=args.upstream_bearer_env,
+        cookie_file=args.upstream_cookie_file,
+        extra_headers=args.upstream_header,
+    )
+    targets = load_targets(
+        target=args.target,
+        list_file=args.list_file,
+        allow_http=args.allow_http,
+        headers=headers,
+    )
+
+    if len(targets) == 1 and args.output is not None:
+        report = relay.pull(
+            targets[0],
+            args.output,
+            chunk_mib=chunk_mib,
+            concurrency=concurrency,
+            retries=retries,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.out_dir is None:
+        if len(targets) == 1:
+            raise ConfigError("单文件下载请提供 --output 或 --out-dir")
+        raise ConfigError("批量清单下载请提供 --out-dir")
+
+    out_dir = args.out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reports = []
+    failures = []
+    for idx, item in enumerate(targets, 1):
+        name = item.output_name or f"item_{idx:04d}.bin"
+        dest = out_dir / name
+        try:
+            report = relay.pull(
+                item,
+                dest,
+                chunk_mib=chunk_mib,
+                concurrency=concurrency,
+                retries=retries,
+            )
+            reports.append(report)
+        except (DownloadError, SourceError, ConfigError) as exc:
+            if not args.continue_on_error:
+                raise
+            failures.append({"target": item.source, "output": str(dest), "error": str(exc)})
+
+    summary = {"completed": reports, "failed": failures}
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 1 if failures else 0
+
+
+def _cmd_openlist_query(args: argparse.Namespace, *, mode: str) -> int:
+    cfg = load_json_config(args.config)
+    args.relay = "openlist"
+    http_client = _make_http_client(args, cfg)
+    relay = _build_relay(args, cfg, http_client)
+    assert isinstance(relay, OpenListRelay)
+    if mode == "inspect":
+        data = relay.inspect(args.path)
+    else:
+        data = relay.list_directory(args.path, page=args.page, per_page=args.per_page)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    file_path = args.file.expanduser().resolve()
+    if not file_path.is_file():
+        raise DownloadError(f"待校验文件不存在: {file_path}")
+    actual_size = file_path.stat().st_size
+    actual_sha = sha256_file(file_path)
+    ok = True
+    if args.expected_size is not None and actual_size != args.expected_size:
+        ok = False
+    if args.expected_sha256 and actual_sha.lower() != args.expected_sha256.lower():
+        ok = False
+    print(
+        json.dumps(
+            {
+                "file": str(file_path),
+                "size": actual_size,
+                "sha256": actual_sha,
+                "ok": ok,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if ok else 1
+
+
+def _cmd_init_config(args: argparse.Namespace) -> int:
+    dest = args.output.expanduser()
+    if dest.exists() and not args.force:
+        raise ConfigError(f"配置文件已存在，拒绝覆盖: {dest}（可用 --force 覆盖）")
+    template = Path(__file__).resolve().parents[1] / "config.example.json"
+    if not template.is_file():
+        raise ConfigError("未找到 config.example.json 模板")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"已生成配置文件模板: {dest}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="drill",
+        description="drill-bit: 模块化大规模科研与遥感数据跨网中转下载工具",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_probe = sub.add_parser("probe", help="探测数据源大小、HTTP Range 支持与中转状态")
+    _add_common_http_args(p_probe)
+    _add_source_args(p_probe)
+
+    p_stage = sub.add_parser("stage", help="生成 Colab + rclone 异步转存任务包")
+    p_stage.add_argument("--config", type=Path, default=None)
+    p_stage.add_argument("--rclone-remote", default=None, help="目标 rclone 远端，如 onedrive:staging")
+    p_stage.add_argument("--openlist-prefix", default=None, help="对应的 OpenList 挂载目录前缀")
+    p_stage.add_argument("--out-dir", type=Path, default=Path("./drill-stage-bundle"))
+    p_stage.add_argument("--allow-http", action="store_true")
+    src_stage = p_stage.add_mutually_exclusive_group(required=True)
+    src_stage.add_argument("--target", default=None)
+    src_stage.add_argument("--list", dest="list_file", type=Path, default=None)
+
+    p_pull = sub.add_parser("pull", help="通过选定中转模块断点并发下载到本地")
+    _add_common_http_args(p_pull)
+    _add_source_args(p_pull)
+    p_pull.add_argument("--output", type=Path, default=None, help="单文件本地保存路径")
+    p_pull.add_argument("--out-dir", type=Path, default=None, help="批量或单文件保存目录")
+    p_pull.add_argument("--chunk-mib", type=int, default=None)
+    p_pull.add_argument("--concurrency", type=int, default=None)
+    p_pull.add_argument("--retries", type=int, default=None)
+    p_pull.add_argument("--continue-on-error", action="store_true")
+
+    p_inspect = sub.add_parser("inspect", help="查询 OpenList 文件/目录元数据（不下载）")
+    _add_common_http_args(p_inspect)
+    p_inspect.add_argument("--path", required=True)
+
+    p_list = sub.add_parser("list", help="分页列出 OpenList 目录内容（不递归）")
+    _add_common_http_args(p_list)
+    p_list.add_argument("--path", required=True)
+    p_list.add_argument("--page", type=int, default=1)
+    p_list.add_argument("--per-page", type=int, default=50)
+
+    p_verify = sub.add_parser("verify", help="校验本地文件大小与 SHA-256")
+    p_verify.add_argument("--file", type=Path, required=True)
+    p_verify.add_argument("--expected-size", type=int, default=None)
+    p_verify.add_argument("--expected-sha256", default=None)
+
+    p_init = sub.add_parser("init-config", help="初始化本地脱敏配置文件模板")
+    p_init.add_argument("--output", type=Path, default=Path("~/.config/drill-bit/config.json"))
+    p_init.add_argument("--force", action="store_true")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "probe":
+            return _cmd_probe(args)
+        if args.command == "stage":
+            return _cmd_stage(args)
+        if args.command == "pull":
+            return _cmd_pull(args)
+        if args.command == "inspect":
+            return _cmd_openlist_query(args, mode="inspect")
+        if args.command == "list":
+            return _cmd_openlist_query(args, mode="list")
+        if args.command == "verify":
+            return _cmd_verify(args)
+        if args.command == "init-config":
+            return _cmd_init_config(args)
+        parser.error("unknown command")
+        return 2
+    except KeyboardInterrupt:
+        print("已中断；已完成分块保留在 .drill-parts，可重跑续传", file=sys.stderr)
+        return 130
+    except (DownloadError, SourceError, ConfigError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"本地文件系统异常: {exc.strerror or exc}", file=sys.stderr)
+        return 1

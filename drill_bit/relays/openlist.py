@@ -1,0 +1,143 @@
+"""OpenList relay module (compatible with OpenList Worker & self-hosted OpenList behind CF)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+from ..client import DownloadError, HttpClient, fetch_http_range_part, run_chunked_download
+from ..source import SourceTarget, validate_base_origin
+from .base import ProbeInfo, RelayAdapter
+
+
+class OpenListRelay(RelayAdapter):
+    name = "openlist"
+
+    def __init__(
+        self,
+        http_client: HttpClient,
+        *,
+        base_url: str,
+        username: str = "admin",
+        password: str | None = None,
+        token: str | None = None,
+        path_password: str = "",
+        allow_http: bool = False,
+    ) -> None:
+        self.http = http_client
+        self.base = validate_base_origin(base_url, allow_http=allow_http, label="openlist-base-url")
+        parsed = urlsplit(self.base)
+        self.origin = (parsed.scheme, parsed.netloc)
+        self.path_password = path_password
+        if token:
+            self.token = token
+        elif password:
+            resp = self._api("/api/auth/login", {"username": username, "password": password}, auth=False)
+            tok = resp.get("token")
+            if not isinstance(tok, str) or not tok or "\n" in tok or "\r" in tok:
+                raise DownloadError("OpenList 登录未返回有效 token")
+            self.token = tok
+        else:
+            raise DownloadError("openlist 模块需要密码或 API token")
+
+    def _api(self, route: str, payload: dict, *, auth: bool = True) -> dict:
+        headers = {"Authorization": self.token} if auth else {}
+        resp = self.http.request(self.base + route, method="POST", json_payload=payload, headers=headers)
+        if resp.rc != 0 or resp.status != 200 or not resp.data:
+            raise DownloadError(f"OpenList {route} 失败：HTTP {resp.status}，code {resp.rc}")
+        try:
+            body = json.loads(resp.data)
+            if body.get("code") != 200 or not isinstance(body.get("data"), dict):
+                raise DownloadError(f"OpenList {route} 返回异常 code={body.get('code')}")
+            return body["data"]
+        except (ValueError, TypeError) as exc:
+            raise DownloadError("OpenList API 响应格式不符") from exc
+
+    def _resolve_source(self, path: str) -> tuple[dict, str]:
+        data = self._api("/api/fs/get", {"path": path, "password": self.path_password})
+        if data.get("is_dir") or not isinstance(data.get("size"), int) or data["size"] < 0 or not data.get("modified"):
+            raise DownloadError("OpenList 路径必须是有效文件（不能是目录）")
+        signed_url = urljoin(self.base + "/", data.get("raw_url") or "")
+        parsed = urlsplit(signed_url)
+        if (
+            (parsed.scheme, parsed.netloc) != self.origin
+            or not parsed.path.startswith(("/api/p/", "/p/"))
+            or not parse_qs(parsed.query).get("sign")
+            or parsed.username
+            or parsed.password
+        ):
+            raise DownloadError("需要同源且带签名的 OpenList /api/p/ 或 /p/ 下载链接；请核对挂载配置")
+        meta = {"relay": self.name, "base_url": self.base, "path": path, "size": data["size"], "modified": data["modified"]}
+        return meta, signed_url
+
+    def inspect(self, path: str) -> dict:
+        data = self._api("/api/fs/get", {"path": path, "password": self.path_password})
+        return {k: data[k] for k in ("name", "size", "is_dir", "modified", "created") if k in data}
+
+    def list_directory(self, path: str, *, page: int = 1, per_page: int = 50) -> dict:
+        if page < 1 or not 1 <= per_page <= 200:
+            raise DownloadError("目录查询需 page>=1，per_page 在 1..200 之间")
+        data = self._api(
+            "/api/fs/list",
+            {"path": path, "password": self.path_password, "page": page, "per_page": per_page},
+        )
+        content = data.get("content") or []
+        if not isinstance(content, list):
+            raise DownloadError("OpenList 目录响应格式不符")
+        return {
+            "path": path,
+            "page": page,
+            "per_page": per_page,
+            "total": data.get("total"),
+            "content": [
+                {k: item[k] for k in ("name", "size", "is_dir", "modified", "created") if isinstance(item, dict) and k in item}
+                for item in content
+            ],
+        }
+
+    def probe(self, target: SourceTarget) -> ProbeInfo:
+        if target.kind != "openlist":
+            raise DownloadError("openlist 模块需要以 '/' 开头的 OpenList 挂载路径")
+        meta, _ = self._resolve_source(target.source)
+        return ProbeInfo(
+            relay=self.name,
+            target=target.source,
+            size=int(meta["size"]),
+            ranged=True,
+            note="signed same-origin /api/p/ or /p/ link",
+        )
+
+    def pull(
+        self,
+        target: SourceTarget,
+        output: Path,
+        *,
+        chunk_mib: int = 128,
+        concurrency: int = 4,
+        retries: int = 2,
+    ) -> dict:
+        if target.kind != "openlist":
+            raise DownloadError("openlist 模块需要以 '/' 开头的 OpenList 挂载路径")
+        identity, signed_url = self._resolve_source(target.source)
+        size = int(identity["size"])
+        if target.expected_size is not None and target.expected_size != size:
+            raise DownloadError(f"文件大小与清单不一致：清单 {target.expected_size}，实际 {size}")
+        return run_chunked_download(
+            output=output,
+            total_size=size,
+            identity=identity,
+            fetch_part=lambda _idx, start, end, count, part_path: fetch_http_range_part(
+                self.http,
+                signed_url,
+                start=start,
+                end=end,
+                count=count,
+                total_size=size,
+                target=part_path,
+            ),
+            chunk_mib=chunk_mib,
+            concurrency=concurrency,
+            retries=retries,
+            recheck_source=lambda: self._resolve_source(target.source)[0],
+            expected_sha256=target.expected_sha256,
+        )

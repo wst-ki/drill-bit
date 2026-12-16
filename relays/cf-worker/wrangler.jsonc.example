@@ -1,0 +1,35 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "drill-bit-transit",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "compatibility_flags": ["nodejs_compat"],
+  "r2_buckets": [
+    {
+      "binding": "TRANSIT",
+      "bucket_name": "drill-bit-transit"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "your-worker.example.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    // Restrict allowed upstream hosts (comma-separated, e.g. "*.earthdata.nasa.gov,*.amazonaws.com").
+    // "*" allows any public HTTPS host (private/loopback/metadata IPs are always blocked).
+    "ALLOWED_HOSTS": "*",
+    "ALLOW_INSECURE_UPSTREAM": "false"
+  },
+  // Never store TRANSIT_TOKEN in this file. After deploy, run:
+  //   npx wrangler secret put TRANSIT_TOKEN
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 0.1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}
