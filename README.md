@@ -87,6 +87,20 @@ npx wrangler secret put TRANSIT_TOKEN
 python3 scripts/drill.py init-config
 ```
 
+**快速测速并自动优选入口 IP（推荐在首次部署后运行）：**
+```bash
+# 先独立筛查延迟最低的 CF 入口 IP
+python3 scripts/drill.py edge-check --base-url https://your-worker.example.com
+
+# 或直接在 probe / pull 时传 --edge-race 自动测速并绑定最优 IP
+python3 scripts/drill.py pull \
+  --relay cf-proxy \
+  --worker-url https://your-worker.example.com \
+  --edge-race \
+  --target 'https://example.org/remote-sensing/sample.tif' \
+  --output ./downloads/sample.tif
+```
+
 **探测目标并拉取（推荐速度首选 `cf-proxy` + 自定义域名 + `--resolve-ip`）：**
 ```bash
 export DRILL_CF_TOKEN="your-long-random-token"

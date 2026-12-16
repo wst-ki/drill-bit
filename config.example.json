@@ -1,10 +1,12 @@
 {
-  "default_relay": "cf-r2",
+  "default_relay": "cf-proxy",
   "chunk_mib": 128,
   "concurrency": 4,
   "max_r2_inflight_gib": 5.0,
   "retries": 2,
   "timeout_seconds": 300,
+  "low_speed_limit": 1024,
+  "low_speed_time": 30,
   "relays": {
     "cf-r2": {
       "worker_url": "https://your-worker.example.com",

@@ -21,6 +21,7 @@ from .config import (
     load_json_config,
     read_secret,
 )
+from .edge import load_edge_candidates, probe_edge_candidates, select_best_edge_ip
 from .relays import (
     CfProxyRelay,
     CfR2Relay,
@@ -39,10 +40,12 @@ def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, default=None, help="可选 JSON 配置文件路径")
     parser.add_argument("--relay", choices=RELAY_CHOICES, default=None, help="指定中转模块")
     parser.add_argument("--resolve-ip", default=None, help="临时固定 CF/服务端入口 IP（保持 TLS/SNI 校验）")
+    parser.add_argument("--edge-race", action="store_true", help="自动测速候选 CF 边缘 IP 并选用最快入口")
+    parser.add_argument("--edge-candidates-file", type=Path, default=None, help="自定义候选边缘 IP 文件")
     parser.add_argument("--ca-file", type=Path, default=None, help="可选可信 CA 证书文件路径")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--low-speed-limit", type=int, default=DEFAULT_LOW_SPEED_LIMIT, help="低速熔断阈值（字节/秒，0 关闭）")
-    parser.add_argument("--low-speed-time", type=int, default=DEFAULT_LOW_SPEED_TIME, help="低速持续触发秒数（0 关闭）")
+    parser.add_argument("--low-speed-limit", type=int, default=None, help="低速熔断阈值（字节/秒，默认 1024，0 关闭）")
+    parser.add_argument("--low-speed-time", type=int, default=None, help="低速持续触发秒数（默认 30，0 关闭）")
     parser.add_argument("--engine", choices=("auto", "curl", "stdlib"), default="auto")
     parser.add_argument("--allow-http", action="store_true", help="仅限本地测试：允许明文 HTTP")
 
@@ -78,7 +81,7 @@ def _add_source_args(parser: argparse.ArgumentParser) -> None:
 
 def _build_relay(args: argparse.Namespace, cfg: dict[str, Any], http_client: HttpClient) -> RelayAdapter:
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
-    relay_name = args.relay or cfg.get("default_relay") or "cf-r2"
+    relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
     rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
 
     if relay_name == "direct":
@@ -165,14 +168,47 @@ def _build_relay(args: argparse.Namespace, cfg: dict[str, Any], http_client: Htt
 
 def _make_http_client(args: argparse.Namespace, cfg: dict[str, Any]) -> HttpClient:
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
-    relay_name = args.relay or cfg.get("default_relay") or "cf-r2"
+    relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
     rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
     resolve_ip = args.resolve_ip or rcfg.get("resolve_ip")
+    if not resolve_ip and getattr(args, "edge_race", False):
+        if relay_name in ("cf-proxy", "cf-r2"):
+            race_url = args.worker_url or os.environ.get("DRILL_CF_WORKER_URL") or rcfg.get("worker_url")
+            probe_path = "/health"
+        elif relay_name == "openlist":
+            race_url = args.base_url or os.environ.get("DRILL_OPENLIST_URL") or rcfg.get("base_url")
+            probe_path = "/"
+        else:
+            race_url = None
+            probe_path = "/health"
+        if race_url:
+            best_ip, _ = select_best_edge_ip(
+                race_url,
+                candidates_file=getattr(args, "edge_candidates_file", None),
+                probe_path=probe_path,
+                timeout=min(args.timeout, 6),
+                ca_file=args.ca_file,
+                allow_http=args.allow_http,
+                engine=args.engine,
+            )
+            resolve_ip = best_ip
+            print(f"edge-race 选中入口 IP: {resolve_ip}", flush=True)
+
+    low_speed_limit = (
+        args.low_speed_limit
+        if args.low_speed_limit is not None
+        else int(cfg.get("low_speed_limit", DEFAULT_LOW_SPEED_LIMIT))
+    )
+    low_speed_time = (
+        args.low_speed_time
+        if args.low_speed_time is not None
+        else int(cfg.get("low_speed_time", DEFAULT_LOW_SPEED_TIME))
+    )
     return HttpClient(
         resolve_ip=resolve_ip,
         timeout=args.timeout,
-        low_speed_limit=args.low_speed_limit,
-        low_speed_time=args.low_speed_time,
+        low_speed_limit=low_speed_limit,
+        low_speed_time=low_speed_time,
         ca_file=args.ca_file,
         allow_http=args.allow_http,
         engine=args.engine,
@@ -352,6 +388,51 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_edge_check(args: argparse.Namespace) -> int:
+    cfg = load_json_config(args.config)
+    relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+    rcfg = relays_cfg.get("cf-proxy", {}) if isinstance(relays_cfg.get("cf-proxy"), dict) else {}
+    base_url = args.base_url or os.environ.get("DRILL_CF_WORKER_URL") or rcfg.get("worker_url")
+    if not base_url:
+        raise ConfigError("edge-check 需要 --base-url 或环境变量 DRILL_CF_WORKER_URL")
+    candidates = load_edge_candidates(
+        candidates=args.candidate,
+        candidates_file=args.candidates_file,
+    )
+    ranked = probe_edge_candidates(
+        base_url,
+        candidates,
+        probe_path=args.probe_path,
+        timeout=args.timeout,
+        ca_file=args.ca_file,
+        allow_http=args.allow_http,
+        engine=args.engine,
+    )
+    best = next((r.ip for r in ranked if r.ok), None)
+    print(
+        json.dumps(
+            {
+                "base_url": base_url,
+                "probe_path": args.probe_path,
+                "recommended_ip": best,
+                "results": [
+                    {
+                        "ip": r.ip,
+                        "ok": r.ok,
+                        "status": r.status,
+                        "latency_ms": r.latency_ms,
+                        "error": r.error,
+                    }
+                    for r in ranked
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if best else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="drill",
@@ -402,6 +483,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--output", type=Path, default=Path("~/.config/drill-bit/config.json"))
     p_init.add_argument("--force", action="store_true")
 
+    p_edge = sub.add_parser("edge-check", help="测速候选 Cloudflare 边缘 IP 并推荐最优 --resolve-ip")
+    p_edge.add_argument("--config", type=Path, default=None)
+    p_edge.add_argument("--base-url", default=None, help="目标 Worker 或 OpenList 域名")
+    p_edge.add_argument("--probe-path", default="/health", help="探测路径（默认 /health）")
+    p_edge.add_argument("--candidate", action="append", default=[], help="追加候选 IP（可多次指定）")
+    p_edge.add_argument("--candidates-file", type=Path, default=None, help="候选 IP 列表文件")
+    p_edge.add_argument("--timeout", type=int, default=5)
+    p_edge.add_argument("--ca-file", type=Path, default=None)
+    p_edge.add_argument("--engine", choices=("auto", "curl", "stdlib"), default="auto")
+    p_edge.add_argument("--allow-http", action="store_true")
+
     return parser
 
 
@@ -423,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_verify(args)
         if args.command == "init-config":
             return _cmd_init_config(args)
+        if args.command == "edge-check":
+            return _cmd_edge_check(args)
         parser.error("unknown command")
         return 2
     except KeyboardInterrupt:

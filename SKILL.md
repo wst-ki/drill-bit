@@ -39,7 +39,7 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --output ./downloads/scene.tif
    ```
    - 默认 `--chunk-mib 128`、`--concurrency 4`（带宽充裕可试用 `8`，`≥16` 可能退化）、`--low-speed-limit 1024`、`--low-speed-time 30`。
-   - 国内/受限网络务必先测试优选入口 IP 并传入 `--resolve-ip <IP>`（实测比默认 DNS 快数十倍，且不改系统 `hosts`）。
+   - 国内/受限网络务必优选入口 IP：可直接传 `--edge-race` 自动测速，或先跑 `drill.py edge-check --base-url ...` 挑出最低延迟 IP 后传 `--resolve-ip <IP>`（不改系统 `hosts`）。
    - 远程 SSH 跑长任务请使用 `setsid ... --cf-token-file <path> < /dev/null > drill.log 2>&1 &`，不要用 `nohup` 或 `--cf-token-stdin`。
 3. **异步 `stage` + `pull`（Colab + rclone 路线）**：
    ```bash
