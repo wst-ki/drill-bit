@@ -10,6 +10,8 @@
       "bucket_name": "drill-bit-transit"
     }
   ],
+  // Option A (recommended for mainland China): bind a custom domain managed on Cloudflare DNS.
+  // Option B (zero-domain fallback): remove `routes`, set `"workers_dev": true`, and use your `*.workers.dev` URL.
   "routes": [
     {
       "pattern": "your-worker.example.com",

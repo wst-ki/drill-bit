@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="drill-bit logo" width="120" height="120" />
+</p>
+
 # drill-bit（钻头）
 
 > 面向国内科研与遥感用户的模块化大规模数据获取框架与 Agent Skill：无需传统 VPN，自由组合 **Cloudflare Workers / R2**、**自定义域名**、**OpenList** 与 **Colab + rclone**，用统一流程实现断点续传与校验下载。
@@ -10,6 +14,8 @@
 - 有的用户希望用 AI Agent（Claude Code / Codex / OpenCode / Antigravity）按统一规范批量拉取。
 
 `drill-bit` 将流程拆成 **数据源层 → 中转站层 → 用户端层**，屏蔽底层差异，让不同条件的用户共用同一套探测、拉取、断点续传与 SHA-256 核验契约。
+
+> **原理图解**：仓库提供了一页独立的交互式原理与选型图解 [docs/relay-principles.html](docs/relay-principles.html)（下载后用浏览器直接打开，可查看“外段/内段”拆分原理、5 条中介评估标准与 `cf-r2` 5 GiB 滑动窗口时序）。
 
 ## 三层模块化架构
 
@@ -27,11 +33,12 @@
 |---|---|---|
 | 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`**（CF 默认） | 128 MiB 分块滑动窗口，**R2 峰值驻留默认 ≤ 5 GiB**，消费一块立即 `DELETE` 一块，不爆 10 GB 免费层 |
 | 免费 CF 账号 + 可托管域名（未开 R2） | **`cf-proxy`** | 仅用 Worker 做流式 Range 透传，不需要开通 R2 或绑定支付方式 |
+| 仅有免费 CF 账号（无域名） | **`cf-r2` / `cf-proxy`**（`*.workers.dev`） | 直接使用 CF 免费分配的 `*.workers.dev` 子域（可配合 `--resolve-ip`）；国内可达性与稳定性低于自定义域名，作零域名退路 |
 | Colab + OneDrive / Google Drive | **`colab-rclone`** + **`openlist`** | 先跑 `stage` 在 Colab 用 `rclone` 把数据写入网盘，再由本地 `pull` 经 OpenList + CF 域名拉回 |
 | 已有 OpenList 实例 | **`openlist`** | 兼容 OpenList `/api/fs/get`、`/api/fs/list` 与同源签名直链分块下载 |
 | 源站本就高速 / 海外主机 | **`direct`** | 无中转直连，保留并发分块、锁保护、断点续传与 SHA-256 校验 |
 
-> **关于 Cloudflare 域名要求**：由于 `*.workers.dev` 与 `*.r2.dev` 在国内多数网络环境下不可直连或稳定性较差，走 CF 路线通常只需准备 **1 个可由 Cloudflare DNS 完整托管（位于公共后缀列表 PSL 内、可修改 NS）的自有域名或合规免费二级域名**。
+> **关于 Cloudflare 域名要求**：`*.workers.dev` 与 `*.r2.dev` 在国内多数网络环境下较不稳定或容易受阻，因此建议准备 **1 个可由 Cloudflare DNS 完整托管（位于公共后缀列表 PSL 内、可修改 NS）的自有域名或合规免费二级域名**。若暂时没有任何域名，也可将 Worker 发布在免费 `*.workers.dev` 子域上配合 `--resolve-ip` 作为临时零域名退路。
 
 ## 目录结构
 

@@ -13,6 +13,7 @@ token.json
 
 # Machine-local, runtime outputs, and build artifacts
 .local/
+.archify/
 scratch/
 tmp/
 outputs/

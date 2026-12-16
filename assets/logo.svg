@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="drill-bit scientific drill logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B132B"/>
+      <stop offset="100%" stop-color="#1C2541"/>
+    </linearGradient>
+    <linearGradient id="drillBody" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="45%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="fluteCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="strataTeal" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.25"/>
+      <stop offset="50%" stop-color="#2DD4BF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark slate badge -->
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bgGrad)" stroke="#334155" stroke-width="4"/>
+
+  <!-- Subtle scientific coordinate reticle -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#38BDF8" stroke-opacity="0.18" stroke-width="1.5" stroke-dasharray="6 6"/>
+  <line x1="36" y1="128" x2="54" y2="128" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round"/>
+  <line x1="202" y1="128" x2="220" y2="128" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Remote-sensing / data strata layers being pierced at bottom -->
+  <path d="M48 186 Q88 178 128 186 T208 186" fill="none" stroke="url(#strataTeal)" stroke-width="4" stroke-linecap="round"/>
+  <path d="M60 202 Q94 195 128 202 T196 202" fill="none" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round"/>
+  <path d="M76 216 Q102 211 128 216 T180 216" fill="none" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Drill chuck / collar -->
+  <rect x="104" y="36" width="48" height="22" rx="6" fill="#475569" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="96" y="58" width="64" height="14" rx="4" fill="#334155" stroke="#94A3B8" stroke-width="2"/>
+
+  <!-- Drill bit body + tapered tip -->
+  <path d="M106 72 L150 72 L150 156 L128 198 L106 156 Z" fill="url(#drillBody)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Helical cutting flutes -->
+  <path d="M106 84 L150 100 L150 116 L106 100 Z" fill="url(#fluteCyan)"/>
+  <path d="M106 112 L150 128 L150 144 L106 128 Z" fill="url(#fluteCyan)"/>
+  <path d="M106 140 L150 156 L142 171 L106 156 Z" fill="url(#fluteCyan)"/>
+
+  <!-- Highlight edge & breakthrough spark -->
+  <line x1="128" y1="72" x2="128" y2="196" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="128" cy="198" r="5" fill="#2DD4BF"/>
+  <circle cx="128" cy="198" r="10" fill="#2DD4BF" fill-opacity="0.25"/>
+</svg>
