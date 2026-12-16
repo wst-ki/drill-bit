@@ -20,6 +20,8 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 
 ## 2. 标准执行流程（先探测，再传输）
 
+> 若环境已编译或安装 Rust 二进制 `drill`（如 `rust/target/release/drill` 或 `PATH` 中的 `drill`），优先使用 `drill <子命令>`；无编译环境时使用 `python3 scripts/drill.py <子命令>`，参数与断点格式完全兼容。
+
 1. **先 `probe` 核对大小与 Range 支持**（不写大文件到本地）：
    ```bash
    python3 scripts/drill.py probe \

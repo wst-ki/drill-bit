@@ -1,0 +1,719 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::json;
+
+use crate::client::{sha256_file, HttpClient};
+use crate::config::{
+    expand_tilde, load_json_config, read_secret, AppConfig, DEFAULT_CHUNK_MIB,
+    DEFAULT_CONCURRENCY, DEFAULT_LOW_SPEED_LIMIT, DEFAULT_LOW_SPEED_TIME,
+    DEFAULT_MAX_R2_INFLIGHT_GIB, DEFAULT_RETRIES, DEFAULT_TIMEOUT_SECONDS,
+};
+use crate::edge::{load_edge_candidates, probe_edge_candidates, select_best_edge_ip};
+use crate::error::{DrillError, Result};
+use crate::relays::cf_proxy::CfProxyRelay;
+use crate::relays::cf_r2::CfR2Relay;
+use crate::relays::colab_rclone::{generate_colab_stage_bundle, ColabRcloneRelay};
+use crate::relays::direct::DirectRelay;
+use crate::relays::openlist::OpenListRelay;
+use crate::relays::RelayKind;
+use crate::source::{build_upstream_headers, load_targets};
+
+const CONFIG_EXAMPLE_JSON: &str = include_str!("../../config.example.json");
+
+#[derive(Debug, Clone, ValueEnum)]
+pub enum RelayChoice {
+    #[value(name = "cf-r2")]
+    CfR2,
+    #[value(name = "cf-proxy")]
+    CfProxy,
+    #[value(name = "openlist")]
+    OpenList,
+    #[value(name = "colab-rclone")]
+    ColabRclone,
+    #[value(name = "direct")]
+    Direct,
+}
+
+impl RelayChoice {
+    fn as_str(&self) -> &'static str {
+        match self {
+            RelayChoice::CfR2 => "cf-r2",
+            RelayChoice::CfProxy => "cf-proxy",
+            RelayChoice::OpenList => "openlist",
+            RelayChoice::ColabRclone => "colab-rclone",
+            RelayChoice::Direct => "direct",
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "drill",
+    version,
+    about = "drill-bit: 模块化大规模科研与遥感数据跨网中转下载工具 (Rust)"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct CommonHttpArgs {
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    pub relay: Option<RelayChoice>,
+    #[arg(long)]
+    pub resolve_ip: Option<String>,
+    #[arg(long)]
+    pub edge_race: bool,
+    #[arg(long)]
+    pub edge_candidates_file: Option<PathBuf>,
+    #[arg(long)]
+    pub ca_file: Option<PathBuf>,
+    #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS)]
+    pub timeout: u64,
+    #[arg(long)]
+    pub low_speed_limit: Option<u64>,
+    #[arg(long)]
+    pub low_speed_time: Option<u64>,
+    #[arg(long)]
+    pub allow_http: bool,
+
+    // CF Worker options
+    #[arg(long)]
+    pub worker_url: Option<String>,
+    #[arg(long)]
+    pub cf_token_file: Option<PathBuf>,
+    #[arg(long)]
+    pub cf_token_stdin: bool,
+    #[arg(long, default_value = "DRILL_CF_TOKEN")]
+    pub cf_token_env: String,
+    #[arg(long)]
+    pub max_inflight_gib: Option<f64>,
+
+    // OpenList options
+    #[arg(long)]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub username: Option<String>,
+    #[arg(long)]
+    pub password_file: Option<PathBuf>,
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    #[arg(long)]
+    pub token_stdin: bool,
+    #[arg(long)]
+    pub path_password_file: Option<PathBuf>,
+
+    // Colab / rclone options
+    #[arg(long)]
+    pub rclone_remote: Option<String>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct SourceArgs {
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long = "list")]
+    pub list_file: Option<PathBuf>,
+    #[arg(long)]
+    pub upstream_bearer_file: Option<PathBuf>,
+    #[arg(long)]
+    pub upstream_bearer_env: Option<String>,
+    #[arg(long)]
+    pub upstream_cookie_file: Option<PathBuf>,
+    #[arg(long = "upstream-header")]
+    pub upstream_header: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// 探测数据源大小、HTTP Range 支持与中转状态
+    Probe {
+        #[command(flatten)]
+        http: CommonHttpArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+    },
+    /// 生成 Colab + rclone 异步转存任务包
+    Stage {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        rclone_remote: Option<String>,
+        #[arg(long)]
+        openlist_prefix: Option<String>,
+        #[arg(long, default_value = "./drill-stage-bundle")]
+        out_dir: PathBuf,
+        #[arg(long)]
+        allow_http: bool,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long = "list")]
+        list_file: Option<PathBuf>,
+    },
+    /// 通过选定中转模块断点并发下载到本地
+    Pull {
+        #[command(flatten)]
+        http: CommonHttpArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        chunk_mib: Option<usize>,
+        #[arg(long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        retries: Option<usize>,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+    /// 查询 OpenList 文件/目录元数据（不下载）
+    Inspect {
+        #[command(flatten)]
+        http: CommonHttpArgs,
+        #[arg(long)]
+        path: String,
+    },
+    /// 分页列出 OpenList 目录内容（不递归）
+    List {
+        #[command(flatten)]
+        http: CommonHttpArgs,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 1)]
+        page: u64,
+        #[arg(long, default_value_t = 50)]
+        per_page: u64,
+    },
+    /// 校验本地文件大小与 SHA-256
+    Verify {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        expected_size: Option<u64>,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
+    /// 初始化本地脱敏配置文件模板
+    InitConfig {
+        #[arg(long, default_value = "~/.config/drill-bit/config.json")]
+        output: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// 测速候选 Cloudflare 边缘 IP 并推荐最优 --resolve-ip
+    EdgeCheck {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, default_value = "/health")]
+        probe_path: String,
+        #[arg(long = "candidate")]
+        candidate: Vec<String>,
+        #[arg(long)]
+        candidates_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        #[arg(long)]
+        allow_http: bool,
+    },
+}
+
+fn effective_relay_name(args: &CommonHttpArgs, cfg: &AppConfig) -> String {
+    args.relay
+        .as_ref()
+        .map(|r| r.as_str().to_string())
+        .or_else(|| cfg.default_relay.clone())
+        .unwrap_or_else(|| "cf-proxy".to_string())
+}
+
+async fn make_http_clients(
+    args: &CommonHttpArgs,
+    cfg: &AppConfig,
+    relay_name: &str,
+) -> Result<(HttpClient, HttpClient)> {
+    let rcfg = cfg.relays.get(relay_name).cloned().unwrap_or_default();
+    let mut resolve_ip = args.resolve_ip.clone().or(rcfg.resolve_ip.clone());
+
+    if resolve_ip.is_none() && args.edge_race {
+        let (race_url, probe_path) = match relay_name {
+            "cf-proxy" | "cf-r2" => (
+                args.worker_url
+                    .clone()
+                    .or_else(|| std::env::var("DRILL_CF_WORKER_URL").ok())
+                    .or(rcfg.worker_url.clone()),
+                "/health",
+            ),
+            "openlist" => (
+                args.base_url
+                    .clone()
+                    .or_else(|| std::env::var("DRILL_OPENLIST_URL").ok())
+                    .or(rcfg.base_url.clone()),
+                "/",
+            ),
+            _ => (None, "/health"),
+        };
+        if let Some(url) = race_url {
+            let (best_ip, _) = select_best_edge_ip(
+                &url,
+                &[],
+                args.edge_candidates_file.as_deref(),
+                probe_path,
+                args.timeout.min(6),
+                args.ca_file.as_deref(),
+                args.allow_http,
+            )
+            .await?;
+            println!("edge-race 选中入口 IP: {best_ip}");
+            resolve_ip = Some(best_ip);
+        }
+    }
+
+    let low_speed_limit = args
+        .low_speed_limit
+        .or(cfg.low_speed_limit)
+        .unwrap_or(DEFAULT_LOW_SPEED_LIMIT);
+    let low_speed_time = args
+        .low_speed_time
+        .or(cfg.low_speed_time)
+        .unwrap_or(DEFAULT_LOW_SPEED_TIME);
+
+    let follow = HttpClient::new(
+        resolve_ip.as_deref(),
+        args.timeout,
+        low_speed_limit,
+        low_speed_time,
+        args.ca_file.as_deref(),
+        args.allow_http,
+        true,
+    )?;
+    let no_redirect = HttpClient::new(
+        resolve_ip.as_deref(),
+        args.timeout,
+        low_speed_limit,
+        low_speed_time,
+        args.ca_file.as_deref(),
+        args.allow_http,
+        false,
+    )?;
+    Ok((follow, no_redirect))
+}
+
+async fn build_relay(
+    args: &CommonHttpArgs,
+    cfg: &AppConfig,
+    relay_name: &str,
+    http_follow: HttpClient,
+    http_no_redirect: HttpClient,
+) -> Result<RelayKind> {
+    let rcfg = cfg.relays.get(relay_name).cloned().unwrap_or_default();
+    match relay_name {
+        "direct" => Ok(RelayKind::Direct(DirectRelay { http: http_follow })),
+        "cf-proxy" | "cf-r2" => {
+            let worker_url = args
+                .worker_url
+                .clone()
+                .or_else(|| std::env::var("DRILL_CF_WORKER_URL").ok())
+                .or(rcfg.worker_url)
+                .ok_or_else(|| {
+                    DrillError::Config(format!(
+                        "{relay_name} 需要 --worker-url 或环境变量 DRILL_CF_WORKER_URL"
+                    ))
+                })?;
+            let token_env = rcfg.token_env.unwrap_or_else(|| args.cf_token_env.clone());
+            let token = read_secret(
+                args.cf_token_file.as_deref(),
+                args.cf_token_stdin,
+                Some(&token_env),
+                true,
+                "CF Worker TRANSIT_TOKEN",
+            )?
+            .expect("required");
+            if relay_name == "cf-proxy" {
+                Ok(RelayKind::CfProxy(CfProxyRelay::new(
+                    http_follow,
+                    &worker_url,
+                    &token,
+                    args.allow_http,
+                )?))
+            } else {
+                let max_gib = args
+                    .max_inflight_gib
+                    .or(cfg.max_r2_inflight_gib)
+                    .unwrap_or(DEFAULT_MAX_R2_INFLIGHT_GIB);
+                Ok(RelayKind::CfR2(CfR2Relay::new(
+                    http_follow,
+                    &worker_url,
+                    &token,
+                    max_gib,
+                    args.allow_http,
+                )?))
+            }
+        }
+        "openlist" => {
+            let base_url = args
+                .base_url
+                .clone()
+                .or_else(|| std::env::var("DRILL_OPENLIST_URL").ok())
+                .or(rcfg.base_url)
+                .ok_or_else(|| {
+                    DrillError::Config(
+                        "openlist 需要 --base-url 或环境变量 DRILL_OPENLIST_URL".to_string(),
+                    )
+                })?;
+            let username = args
+                .username
+                .clone()
+                .or_else(|| std::env::var("DRILL_OPENLIST_USER").ok())
+                .or(rcfg.username)
+                .unwrap_or_else(|| "admin".to_string());
+            let pass_file = args
+                .password_file
+                .clone()
+                .or_else(|| {
+                    std::env::var("DRILL_OPENLIST_PASS_FILE")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| rcfg.password_file.map(PathBuf::from));
+            let token = read_secret(
+                args.token_file.as_deref(),
+                args.token_stdin,
+                None,
+                false,
+                "OpenList Token",
+            )?;
+            let password = if token.is_none() {
+                read_secret(
+                    pass_file.as_deref(),
+                    args.password_stdin,
+                    None,
+                    true,
+                    "OpenList 密码",
+                )?
+            } else {
+                None
+            };
+            let path_password = read_secret(
+                args.path_password_file.as_deref(),
+                false,
+                None,
+                false,
+                "OpenList 目录密码",
+            )?
+            .unwrap_or_default();
+
+            let ol = OpenListRelay::connect(
+                http_follow,
+                http_no_redirect,
+                &base_url,
+                &username,
+                password.as_deref(),
+                token.as_deref(),
+                &path_password,
+                args.allow_http,
+            )
+            .await?;
+            Ok(RelayKind::OpenList(ol))
+        }
+        "colab-rclone" => {
+            let remote = args
+                .rclone_remote
+                .clone()
+                .or(rcfg.rclone_remote)
+                .ok_or_else(|| {
+                    DrillError::Config(
+                        "colab-rclone 需要 --rclone-remote（例如 onedrive:staging）".to_string(),
+                    )
+                })?;
+            Ok(RelayKind::ColabRclone(ColabRcloneRelay::new(&remote)?))
+        }
+        other => Err(DrillError::Config(format!("不支持的中转模块: {other}"))),
+    }
+}
+
+pub async fn run(cli: Cli) -> Result<i32> {
+    match cli.command {
+        Commands::Probe { http, source } => {
+            let cfg = load_json_config(http.config.as_deref())?;
+            let relay_name = effective_relay_name(&http, &cfg);
+            let (http_follow, http_no_redir) =
+                make_http_clients(&http, &cfg, &relay_name).await?;
+            let relay = build_relay(&http, &cfg, &relay_name, http_follow, http_no_redir).await?;
+            let headers = build_upstream_headers(
+                source.upstream_bearer_file.as_deref(),
+                source.upstream_bearer_env.as_deref(),
+                source.upstream_cookie_file.as_deref(),
+                &source.upstream_header,
+            )?;
+            let targets = load_targets(
+                source.target.as_deref(),
+                source.list_file.as_deref(),
+                http.allow_http,
+                &headers,
+            )?;
+            let mut results = Vec::with_capacity(targets.len());
+            for item in &targets {
+                results.push(relay.probe(item).await?);
+            }
+            if results.len() == 1 {
+                println!("{}", serde_json::to_string_pretty(&results[0]).unwrap());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "items": results })).unwrap()
+                );
+            }
+            Ok(0)
+        }
+        Commands::Stage {
+            config,
+            rclone_remote,
+            openlist_prefix,
+            out_dir,
+            allow_http,
+            target,
+            list_file,
+        } => {
+            let cfg = load_json_config(config.as_deref())?;
+            let rcfg = cfg.relays.get("colab-rclone").cloned().unwrap_or_default();
+            let remote = rclone_remote.or(rcfg.rclone_remote).ok_or_else(|| {
+                DrillError::Config(
+                    "stage 需要 --rclone-remote（例如 onedrive:remote-sensing-staging）"
+                        .to_string(),
+                )
+            })?;
+            let prefix = openlist_prefix.or(rcfg.openlist_prefix);
+            let empty = std::collections::HashMap::new();
+            let targets = load_targets(target.as_deref(), list_file.as_deref(), allow_http, &empty)?;
+            let summary = generate_colab_stage_bundle(
+                &targets,
+                &out_dir,
+                &remote,
+                prefix.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            Ok(0)
+        }
+        Commands::Pull {
+            http,
+            source,
+            output,
+            out_dir,
+            chunk_mib,
+            concurrency,
+            retries,
+            continue_on_error,
+        } => {
+            let cfg = load_json_config(http.config.as_deref())?;
+            let relay_name = effective_relay_name(&http, &cfg);
+            let (http_follow, http_no_redir) =
+                make_http_clients(&http, &cfg, &relay_name).await?;
+            let relay = build_relay(&http, &cfg, &relay_name, http_follow, http_no_redir).await?;
+            let chunk_mib = chunk_mib.or(cfg.chunk_mib).unwrap_or(DEFAULT_CHUNK_MIB);
+            let concurrency = concurrency.or(cfg.concurrency).unwrap_or(DEFAULT_CONCURRENCY);
+            let retries = retries.or(cfg.retries).unwrap_or(DEFAULT_RETRIES);
+
+            let headers = build_upstream_headers(
+                source.upstream_bearer_file.as_deref(),
+                source.upstream_bearer_env.as_deref(),
+                source.upstream_cookie_file.as_deref(),
+                &source.upstream_header,
+            )?;
+            let targets = load_targets(
+                source.target.as_deref(),
+                source.list_file.as_deref(),
+                http.allow_http,
+                &headers,
+            )?;
+
+            if targets.len() == 1 {
+                if let Some(out) = output {
+                    let report = relay
+                        .pull(&targets[0], &out, chunk_mib, concurrency, retries)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    return Ok(0);
+                }
+            }
+
+            let out_dir = out_dir.ok_or_else(|| {
+                if targets.len() == 1 {
+                    DrillError::Config("单文件下载请提供 --output 或 --out-dir".to_string())
+                } else {
+                    DrillError::Config("批量清单下载请提供 --out-dir".to_string())
+                }
+            })?;
+            let expanded_dir = expand_tilde(&out_dir);
+            std::fs::create_dir_all(&expanded_dir)?;
+
+            let mut reports = Vec::new();
+            let mut failures = Vec::new();
+            for (idx, item) in targets.iter().enumerate() {
+                let name = item
+                    .output_name
+                    .clone()
+                    .unwrap_or_else(|| format!("item_{:04}.bin", idx + 1));
+                let dest = expanded_dir.join(name);
+                match relay.pull(item, &dest, chunk_mib, concurrency, retries).await {
+                    Ok(r) => reports.push(r),
+                    Err(e) if continue_on_error => {
+                        failures.push(json!({
+                            "target": item.source,
+                            "output": dest.display().to_string(),
+                            "error": e.to_string(),
+                        }));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "completed": reports,
+                    "failed": failures,
+                }))
+                .unwrap()
+            );
+            Ok(if failures.is_empty() { 0 } else { 1 })
+        }
+        Commands::Inspect { mut http, path } => {
+            let cfg = load_json_config(http.config.as_deref())?;
+            http.relay = Some(RelayChoice::OpenList);
+            let (http_follow, http_no_redir) =
+                make_http_clients(&http, &cfg, "openlist").await?;
+            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir).await?;
+            let RelayKind::OpenList(ol) = relay else {
+                unreachable!();
+            };
+            let data = ol.inspect(&path).await?;
+            println!("{}", serde_json::to_string_pretty(&data).unwrap());
+            Ok(0)
+        }
+        Commands::List {
+            mut http,
+            path,
+            page,
+            per_page,
+        } => {
+            let cfg = load_json_config(http.config.as_deref())?;
+            http.relay = Some(RelayChoice::OpenList);
+            let (http_follow, http_no_redir) =
+                make_http_clients(&http, &cfg, "openlist").await?;
+            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir).await?;
+            let RelayKind::OpenList(ol) = relay else {
+                unreachable!();
+            };
+            let data = ol.list_directory(&path, page, per_page).await?;
+            println!("{}", serde_json::to_string_pretty(&data).unwrap());
+            Ok(0)
+        }
+        Commands::Verify {
+            file,
+            expected_size,
+            expected_sha256,
+        } => {
+            let resolved = expand_tilde(&file);
+            if !resolved.is_file() {
+                return Err(DrillError::Download(format!(
+                    "待校验文件不存在: {}",
+                    resolved.display()
+                )));
+            }
+            let actual_size = std::fs::metadata(&resolved)?.len();
+            let actual_sha = sha256_file(&resolved)?;
+            let mut ok = true;
+            if let Some(s) = expected_size {
+                if actual_size != s {
+                    ok = false;
+                }
+            }
+            if let Some(h) = &expected_sha256 {
+                if actual_sha.to_ascii_lowercase() != h.to_ascii_lowercase() {
+                    ok = false;
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "file": resolved.display().to_string(),
+                    "size": actual_size,
+                    "sha256": actual_sha,
+                    "ok": ok,
+                }))
+                .unwrap()
+            );
+            Ok(if ok { 0 } else { 1 })
+        }
+        Commands::InitConfig { output, force } => {
+            let dest = expand_tilde(&output);
+            if dest.exists() && !force {
+                return Err(DrillError::Config(format!(
+                    "配置文件已存在，拒绝覆盖: {}（可用 --force 覆盖）",
+                    dest.display()
+                )));
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, CONFIG_EXAMPLE_JSON)?;
+            println!("已生成配置文件模板: {}", dest.display());
+            Ok(0)
+        }
+        Commands::EdgeCheck {
+            config,
+            base_url,
+            probe_path,
+            candidate,
+            candidates_file,
+            timeout,
+            ca_file,
+            allow_http,
+        } => {
+            let cfg = load_json_config(config.as_deref())?;
+            let rcfg = cfg.relays.get("cf-proxy").cloned().unwrap_or_default();
+            let url = base_url
+                .or_else(|| std::env::var("DRILL_CF_WORKER_URL").ok())
+                .or(rcfg.worker_url)
+                .ok_or_else(|| {
+                    DrillError::Config(
+                        "edge-check 需要 --base-url 或环境变量 DRILL_CF_WORKER_URL".to_string(),
+                    )
+                })?;
+            let ips = load_edge_candidates(&candidate, candidates_file.as_deref())?;
+            let ranked = probe_edge_candidates(
+                &url,
+                ips,
+                &probe_path,
+                timeout,
+                ca_file.as_deref(),
+                allow_http,
+            )
+            .await?;
+            let best = ranked.iter().find(|r| r.ok).map(|r| r.ip.clone());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "base_url": url,
+                    "probe_path": probe_path,
+                    "recommended_ip": best,
+                    "results": ranked,
+                }))
+                .unwrap()
+            );
+            Ok(if best.is_some() { 0 } else { 1 })
+        }
+    }
+}

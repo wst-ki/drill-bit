@@ -18,9 +18,11 @@ This repository (`wst-ki/drill-bit`) is **PUBLIC**.
 ## Development & Verification Conventions
 
 - **Zero third-party Python dependencies**: Keep `dependencies = []` in `pyproject.toml` (Python 3.9+ standard library; prefer `curl >= 8.4.0` with stdlib HTTP fallback).
+- **Rust CLI (`rust/`)**: Keep `rust/Cargo.toml` self-contained with pure-Rust `rustls` (no system OpenSSL build dependency) and 100% compatible `.drill-parts/state.json` & CLI flag contract with Python.
 - **Cloudflare Worker template (`relays/cf-worker/`)**: Keep constant-time Bearer token validation, private/loopback SSRF blocking, streaming `ReadableStream` transfers (no unbounded buffering), and `observability` enabled.
-- **Tests & Hygiene Check**: Run both before committing or pushing:
+- **Tests & Hygiene Check**: Run before committing or pushing:
   ```bash
   uv run python -m unittest discover -s tests -v
+  (cd rust && cargo test)
   uv run python scripts/check_public_hygiene.py --check-git-identity
   ```

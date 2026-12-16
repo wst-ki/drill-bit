@@ -1,0 +1,571 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use drill_bit::client::{run_chunked_download, HttpClient, PartFetchFn};
+use drill_bit::edge::{probe_edge_candidates, select_best_edge_ip};
+use drill_bit::error::DrillError;
+use drill_bit::relays::cf_proxy::CfProxyRelay;
+use drill_bit::relays::cf_r2::CfR2Relay;
+use drill_bit::relays::direct::DirectRelay;
+use drill_bit::relays::openlist::OpenListRelay;
+use drill_bit::source::{SourceTarget, TargetKind};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+fn spawn_http_server<F>(handler: F) -> String
+where
+    F: Fn(&str, &str, &HashMap<String, String>, &[u8], &mut std::net::TcpStream) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = handler.clone();
+            thread::spawn(move || {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                loop {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = pos + 4;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end - 4]);
+                    let mut lines = head.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    body.truncate(content_len);
+                    handler(&method, &path, &headers, &body, &mut s);
+                    if headers.get("connection").map(String::as_str) == Some("close") {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn write_http_resp(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+#[tokio::test]
+async fn test_direct_chunked_and_non_range() {
+    let mut payload = Vec::new();
+    while payload.len() < 2 * 1024 * 1024 + 9876 {
+        payload.extend_from_slice(b"DRILL_RUST_BAND_DATA_");
+    }
+    payload.truncate(2 * 1024 * 1024 + 9876);
+    let expected_sha = sha256_hex(&payload);
+    let data_arc = Arc::new(payload);
+
+    let base = spawn_http_server(move |_method, path, headers, _body, stream| {
+        if path.starts_with("/ranged") {
+            if let Some(rng) = headers.get("range") {
+                let spec = rng.strip_prefix("bytes=").unwrap();
+                let (s, e) = spec.split_once('-').unwrap();
+                let start: usize = s.parse().unwrap();
+                let end: usize = e.parse::<usize>().unwrap().min(data_arc.len() - 1);
+                let slice = &data_arc[start..=end];
+                write_http_resp(
+                    stream,
+                    206,
+                    "Partial Content",
+                    &[(
+                        "Content-Range",
+                        format!("bytes {start}-{end}/{}", data_arc.len()),
+                    )],
+                    slice,
+                );
+                return;
+            }
+        }
+        write_http_resp(stream, 200, "OK", &[], &data_arc);
+    });
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-t1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let client = HttpClient::new(None, 10, 1024, 5, None, true, true).unwrap();
+    let relay = DirectRelay { http: client };
+
+    let out1 = tmp.join("ranged.tif");
+    let r1 = relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::Http,
+                source: format!("{base}/ranged.tif"),
+                output_name: None,
+                expected_size: None,
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out1,
+            1,
+            3,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.sha256, expected_sha);
+
+    let out2 = tmp.join("single.bin");
+    let r2 = relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::Http,
+                source: format!("{base}/plain.bin"),
+                output_name: None,
+                expected_size: None,
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out2,
+            1,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.sha256, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_low_speed_stall_guard() {
+    let base = spawn_http_server(|_m, _p, _h, _b, stream| {
+        let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/1024\r\nContent-Length: 1024\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        thread::sleep(Duration::from_secs(3));
+    });
+
+    let client = HttpClient::new(None, 10, 1024, 1, None, true, true).unwrap();
+    let started = Instant::now();
+    let res = client
+        .request(
+            &format!("{base}/stall"),
+            reqwest::Method::GET,
+            None,
+            None,
+            None,
+            Some("0-1023"),
+            1024,
+            false,
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(matches!(res, Err(DrillError::Retryable(_))));
+    assert!(elapsed < Duration::from_millis(2500));
+}
+
+#[tokio::test]
+async fn test_resume_from_checkpoint() {
+    let payload = [vec![b'A'; 1024 * 1024], vec![b'B'; 512 * 1024]].concat();
+    let expected_sha = sha256_hex(&payload);
+    let payload_arc = Arc::new(payload);
+    let calls: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = tmp.join("resumable.tif");
+    let identity = json!({"url": "https://example.org/resumable.tif", "size": payload_arc.len()});
+
+    let p1 = payload_arc.clone();
+    let c1 = calls.clone();
+    let fetch: PartFetchFn = Arc::new(move |idx, start, end, _count, target| {
+        let p = p1.clone();
+        let c = c1.clone();
+        Box::pin(async move {
+            let count_idx = {
+                let mut g = c.lock().unwrap();
+                g.push(idx);
+                g.iter().filter(|&&x| x == 1).count()
+            };
+            if idx == 1 && count_idx == 1 {
+                return Err(DrillError::Download("simulated break".to_string()));
+            }
+            std::fs::write(&target, &p[start as usize..=end as usize])?;
+            Ok(())
+        })
+    });
+
+    let first = run_chunked_download(
+        &out,
+        payload_arc.len() as u64,
+        identity.clone(),
+        fetch.clone(),
+        1,
+        1,
+        0,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(first.is_err());
+
+    let second = run_chunked_download(
+        &out,
+        payload_arc.len() as u64,
+        identity,
+        fetch,
+        1,
+        1,
+        0,
+        None,
+        Some(&expected_sha),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.sha256, expected_sha);
+    assert_eq!(second.resumed_bytes, 1024 * 1024);
+    assert_eq!(
+        calls.lock().unwrap().iter().filter(|&&x| x == 0).count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_cf_r2_sliding_window_and_cf_proxy_and_openlist() {
+    let mut payload = Vec::new();
+    while payload.len() < 3 * 1024 * 1024 + 123_456 {
+        payload.extend_from_slice(b"CF_R2_TRANSIT_TILE_");
+    }
+    payload.truncate(3 * 1024 * 1024 + 123_456);
+    let expected_sha = sha256_hex(&payload);
+    let payload_arc = Arc::new(payload);
+
+    let r2_store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let max_inflight = Arc::new(Mutex::new(0usize));
+    let deleted_parts = Arc::new(Mutex::new(0usize));
+    let deleted_jobs = Arc::new(Mutex::new(0usize));
+
+    let p_clone = payload_arc.clone();
+    let store_c = r2_store.clone();
+    let max_c = max_inflight.clone();
+    let del_p_c = deleted_parts.clone();
+    let del_j_c = deleted_jobs.clone();
+
+    let worker_base = spawn_http_server(move |method, path, headers, body, stream| {
+        if headers.get("authorization").map(String::as_str) != Some("Bearer tok-123") {
+            write_http_resp(stream, 401, "Unauthorized", &[], b"{}");
+            return;
+        }
+        if method == "POST" && path == "/transfer" {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let mb = v["chunk_size_mb"].as_u64().unwrap_or(128);
+            let res = json!({
+                "job_id": "job1",
+                "url": v["url"],
+                "size": p_clone.len(),
+                "ranged": true,
+                "chunk_size": mb * 1024 * 1024,
+                "parts": 4
+            });
+            write_http_resp(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                res.to_string().as_bytes(),
+            );
+            return;
+        }
+        if path.starts_with("/transfer/job1/part/") {
+            let part_idx: usize = path.rsplit('/').next().unwrap().parse().unwrap();
+            let key = format!("job1/{part_idx:06}");
+            if method == "POST" {
+                let start = part_idx * 1024 * 1024;
+                let end = (start + 1024 * 1024).min(p_clone.len()) - 1;
+                let chunk = p_clone[start..=end].to_vec();
+                let mut g = store_c.lock().unwrap();
+                g.insert(key, chunk);
+                let mut mg = max_c.lock().unwrap();
+                *mg = (*mg).max(g.len());
+                write_http_resp(stream, 200, "OK", &[], b"{\"stored\":true}");
+                return;
+            }
+            if method == "GET" {
+                let chunk = store_c.lock().unwrap().get(&key).cloned();
+                if let Some(c) = chunk {
+                    write_http_resp(stream, 200, "OK", &[], &c);
+                } else {
+                    write_http_resp(stream, 404, "Not Found", &[], b"{}");
+                }
+                return;
+            }
+            if method == "DELETE" {
+                if store_c.lock().unwrap().remove(&key).is_some() {
+                    *del_p_c.lock().unwrap() += 1;
+                }
+                write_http_resp(stream, 200, "OK", &[], b"{\"deleted\":true}");
+                return;
+            }
+        }
+        if method == "DELETE" && path == "/transfer/job1" {
+            *del_j_c.lock().unwrap() += 1;
+            write_http_resp(stream, 200, "OK", &[], b"{\"deleted\":0}");
+            return;
+        }
+        if method == "GET" && path.starts_with("/proxy") {
+            let rng = headers.get("range").unwrap();
+            let spec = rng.strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse::<usize>().unwrap().min(p_clone.len() - 1);
+            write_http_resp(
+                stream,
+                206,
+                "Partial Content",
+                &[(
+                    "Content-Range",
+                    format!("bytes {start}-{end}/{}", p_clone.len()),
+                )],
+                &p_clone[start..=end],
+            );
+            return;
+        }
+        write_http_resp(stream, 404, "Not Found", &[], b"{}");
+    });
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-relays-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let client = HttpClient::new(None, 10, 1024, 5, None, true, true).unwrap();
+    let r2_relay = CfR2Relay::new(
+        client.clone(),
+        &worker_base,
+        "tok-123",
+        2.0 / 1024.0, // 2 MiB window
+        true,
+    )
+    .unwrap();
+    let out_r2 = tmp.join("r2.tif");
+    let r2_rep = r2_relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::Http,
+                source: "https://example.org/r2.tif".to_string(),
+                output_name: None,
+                expected_size: None,
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out_r2,
+            1,
+            4,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_rep.sha256, expected_sha);
+    assert!(r2_store.lock().unwrap().is_empty());
+    assert_eq!(*deleted_parts.lock().unwrap(), 4);
+    assert_eq!(*deleted_jobs.lock().unwrap(), 1);
+    assert!(*max_inflight.lock().unwrap() <= 2);
+
+    let proxy_relay = CfProxyRelay::new(client.clone(), &worker_base, "tok-123", true).unwrap();
+    let out_proxy = tmp.join("proxy.tif");
+    let p_rep = proxy_relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::Http,
+                source: "https://example.org/proxy.tif".to_string(),
+                output_name: None,
+                expected_size: None,
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out_proxy,
+            1,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_rep.sha256, expected_sha);
+
+    // Mock OpenList server
+    let p_ol = payload_arc.clone();
+    let ol_base = spawn_http_server(move |method, path, headers, _body, stream| {
+        if method == "POST" && path == "/api/auth/login" {
+            write_http_resp(
+                stream,
+                200,
+                "OK",
+                &[],
+                b"{\"code\":200,\"data\":{\"token\":\"ol-tok\"}}",
+            );
+            return;
+        }
+        if method == "POST" && path == "/api/fs/get" {
+            let body = json!({
+                "code": 200,
+                "data": {
+                    "name": "scene.tif",
+                    "size": p_ol.len(),
+                    "is_dir": false,
+                    "modified": "2026-12-16T00:00:00Z",
+                    "raw_url": "/p/onedrive/scene.tif?sign=abc"
+                }
+            });
+            write_http_resp(stream, 200, "OK", &[], body.to_string().as_bytes());
+            return;
+        }
+        if method == "GET" && path == "/p/onedrive/scene.tif?sign=abc" {
+            let rng = headers.get("range").unwrap();
+            let spec = rng.strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse::<usize>().unwrap().min(p_ol.len() - 1);
+            write_http_resp(
+                stream,
+                206,
+                "Partial Content",
+                &[(
+                    "Content-Range",
+                    format!("bytes {start}-{end}/{}", p_ol.len()),
+                )],
+                &p_ol[start..=end],
+            );
+            return;
+        }
+        write_http_resp(stream, 404, "Not Found", &[], b"{}");
+    });
+
+    let ol_no_redir = HttpClient::new(None, 10, 1024, 5, None, true, false).unwrap();
+    let ol_relay = OpenListRelay::connect(
+        client,
+        ol_no_redir,
+        &ol_base,
+        "admin",
+        Some("pw"),
+        None,
+        "",
+        true,
+    )
+    .await
+    .unwrap();
+    let out_ol = tmp.join("ol.tif");
+    let ol_rep = ol_relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::OpenList,
+                source: "/onedrive/scene.tif".to_string(),
+                output_name: None,
+                expected_size: None,
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out_ol,
+            1,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ol_rep.sha256, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_edge_rejects_403_and_selects_200() {
+    let base = spawn_http_server(|_m, path, _h, _b, stream| {
+        if path == "/blocked" {
+            write_http_resp(stream, 403, "Forbidden", &[], b"blocked");
+        } else {
+            write_http_resp(stream, 200, "OK", &[], b"{\"ok\":true}");
+        }
+    });
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let url = format!("http://localhost:{port}");
+
+    let ranked_403 = probe_edge_candidates(
+        &url,
+        vec!["127.0.0.1".to_string()],
+        "/blocked",
+        2,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!ranked_403[0].ok);
+    assert_eq!(ranked_403[0].status, 403);
+
+    let (best, ranked) = select_best_edge_ip(
+        &url,
+        &["240.0.0.1".to_string(), "127.0.0.1".to_string()],
+        None,
+        "/health",
+        1,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(best, "127.0.0.1");
+    assert!(ranked[0].ok);
+}

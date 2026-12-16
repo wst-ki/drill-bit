@@ -45,12 +45,17 @@
 ```text
 drill-bit/
 ├── SKILL.md                    # 独立 Agent Skill 入口说明
-├── drill_bit/                  # 零第三方依赖 Python 模块化包
-│   ├── cli.py                  # probe / stage / pull / inspect / list / verify / init-config
-│   ├── client.py               # curl 8.4+（优先）与标准库 fallback、跨平台锁、断点续传、SHA-256
+├── drill_bit/                  # 零第三方依赖 Python 模块化包（零编译退路）
+│   ├── cli.py                  # probe / edge-check / stage / pull / inspect / list / verify / init-config
+│   ├── client.py               # curl 8.4+（优先）与标准库 fallback、低速熔断、断点续传、SHA-256
+│   ├── edge.py                 # Cloudflare 公共 anycast IP 测速与 --edge-race 自动优选
 │   ├── source.py               # URL / 批量清单解析与鉴权头装配
 │   ├── manifest.py             # stage ↔ pull 统一清单契约
 │   └── relays/                 # direct / cf_proxy / cf_r2 / openlist / colab_rclone
+├── rust/                       # 原生 Rust CLI（单一静态/独立二进制 `drill`，与 Python 版共用断点协议）
+│   ├── Cargo.toml
+│   ├── src/                    # tokio + reqwest(rustls) + sha2 异步并发引擎
+│   └── tests/                  # 离线集成测试
 ├── relays/
 │   ├── cf-worker/              # 可一键部署的 Cloudflare Worker + R2 模板
 │   └── colab-rclone/           # Colab + rclone 标准化 stage 脚本与说明
@@ -62,9 +67,14 @@ drill-bit/
 
 ## 快速开始
 
-### 1. 环境要求
-- **Python 3.9+**（零第三方 Python 依赖，支持直接运行或通过 `uv run` 安装 `drill` 命令）。
-- 推荐 **curl 8.4.0+**（支持 `--max-filesize` 流式上限保护；若环境缺少新版 curl，会自动回退到内置 Python 标准库 HTTP 引擎）。
+### 1. 运行方式选择（Rust 原生主力 vs Python 零编译退路）
+- **Rust 原生二进制 `drill`（推荐主力）**：单文件异步客户端（`reqwest` + `rustls` + `tokio`），无需 `curl 8.4+` 环境，适合科研服务器/高频大批量拉取：
+  ```bash
+  cd rust && cargo build --release
+  # 产物位于 rust/target/release/drill（可拷入 ~/.local/bin/drill），子命令与 Python 版完全一致
+  ```
+- **Python 3.9+ 零编译版（`scripts/drill.py`）**：零第三方 Python 依赖，推荐搭配 **curl 8.4.0+**（缺少时自动回退标准库 HTTP），适合免编译临时服务器或 Colab 环境。
+- 两者共用同一套 `config.json`、`staged_manifest.json` 与 `.drill-parts/state.json` 断点格式，可无缝互相续传。
 - 仅在使用 `colab-rclone` 本地直拉时按需安装 `rclone`。
 
 ### 2. 部署 Cloudflare Worker 中转站（可选，走 `cf-r2` / `cf-proxy` 时需要）

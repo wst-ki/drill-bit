@@ -25,6 +25,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+rust/target/
 node_modules/
 .wrangler/
 .DS_Store

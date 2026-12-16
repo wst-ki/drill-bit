@@ -1,0 +1,259 @@
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use crate::client::{sha256_file, DownloadReport, DownloadTimings};
+use crate::config::expand_tilde;
+use crate::error::{DrillError, Result};
+use crate::manifest::{write_manifest, StageManifest, StagedItem};
+use crate::relays::ProbeInfo;
+use crate::source::SourceTarget;
+
+const EMBEDDED_DRILL_STAGE_PY: &str = include_str!("../../../relays/colab-rclone/drill_stage.py");
+
+pub fn generate_colab_stage_bundle(
+    targets: &[SourceTarget],
+    out_dir: &Path,
+    rclone_remote: &str,
+    openlist_prefix: Option<&str>,
+) -> Result<Value> {
+    let dest = expand_tilde(out_dir);
+    std::fs::create_dir_all(&dest)?;
+    let abs_dest = if dest.is_absolute() {
+        dest
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
+
+    let urls_path = abs_dest.join("urls.txt");
+    let urls_content = targets
+        .iter()
+        .map(|t| t.source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&urls_path, urls_content)?;
+
+    let script_path = abs_dest.join("drill_stage.py");
+    std::fs::write(&script_path, EMBEDDED_DRILL_STAGE_PY)?;
+
+    let remote_trimmed = rclone_remote.trim_end_matches('/');
+    let items: Vec<StagedItem> = targets
+        .iter()
+        .map(|t| {
+            let name = t
+                .output_name
+                .clone()
+                .unwrap_or_else(|| "file.bin".to_string());
+            let staged_path = match openlist_prefix {
+                Some(prefix) => format!("{}/{}", prefix.trim_end_matches('/'), name),
+                None => format!("{remote_trimmed}/{name}"),
+            };
+            StagedItem {
+                source_url: t.source.clone(),
+                staged_path,
+                output_name: name,
+                size: t.expected_size,
+                sha256: t.expected_sha256.clone(),
+            }
+        })
+        .collect();
+
+    let manifest = StageManifest::new(
+        if openlist_prefix.is_some() {
+            "openlist".to_string()
+        } else {
+            "rclone".to_string()
+        },
+        rclone_remote.to_string(),
+        items,
+    );
+    let preview_path = write_manifest(&abs_dest.join("stage_plan.json"), &manifest)?;
+
+    let prefix_flag = openlist_prefix
+        .map(|p| format!(" --openlist-prefix {p}"))
+        .unwrap_or_default();
+    let cmd_hint = format!(
+        "python3 drill_stage.py --urls-file urls.txt --remote {rclone_remote}{prefix_flag} --manifest-out staged_manifest.json"
+    );
+    let pull_hint = if openlist_prefix.is_some() {
+        "drill pull --relay openlist --base-url https://your-openlist.example.com --password-file ~/.config/drill-bit/openlist.pass --list staged_manifest.json --out-dir ./downloads\n".to_string()
+    } else {
+        format!("drill pull --relay colab-rclone --rclone-remote {rclone_remote} --list staged_manifest.json --out-dir ./downloads\n")
+    };
+    let instructions_path = abs_dest.join("RUN_IN_COLAB.md");
+    let instructions = format!(
+        "# Colab Stage 操作步骤\n\n\
+        1. 将 `urls.txt` 与 `drill_stage.py` 上传至 Colab（确保已在 Colab 配置好 `rclone`）。\n\
+        2. 在 Colab Notebook cell 中运行：\n\n\
+        ```bash\n\
+        !curl -fsSL https://rclone.org/install.sh | sudo bash\n\
+        !{cmd_hint}\n\
+        ```\n\n\
+        3. 将生成的 `staged_manifest.json` 拉回本机后，执行：\n\n\
+        ```bash\n\
+        {pull_hint}\
+        ```\n"
+    );
+    std::fs::write(&instructions_path, instructions)?;
+
+    Ok(json!({
+        "stage_bundle_dir": abs_dest.display().to_string(),
+        "urls_file": urls_path.display().to_string(),
+        "stage_plan": preview_path.display().to_string(),
+        "instructions": instructions_path.display().to_string(),
+        "items": targets.len(),
+    }))
+}
+
+pub struct ColabRcloneRelay {
+    pub remote: String,
+}
+
+impl ColabRcloneRelay {
+    pub fn new(rclone_remote: &str) -> Result<Self> {
+        if rclone_remote.is_empty() || !rclone_remote.contains(':') {
+            return Err(DrillError::Download(
+                "colab-rclone 需要有效的 rclone remote 路径（如 onedrive:staging）".to_string(),
+            ));
+        }
+        Ok(Self {
+            remote: rclone_remote.trim_end_matches('/').to_string(),
+        })
+    }
+
+    fn remote_path(&self, target: &SourceTarget) -> String {
+        if target.source.starts_with('/') {
+            let name = Path::new(&target.source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download.bin");
+            return format!("{}/{name}", self.remote);
+        }
+        if target.source.contains(':')
+            && !target.source.starts_with("http://")
+            && !target.source.starts_with("https://")
+        {
+            return target.source.clone();
+        }
+        let name = target.output_name.as_deref().unwrap_or("download.bin");
+        format!("{}/{name}", self.remote)
+    }
+
+    pub async fn probe(&self, target: &SourceTarget) -> Result<ProbeInfo> {
+        Ok(ProbeInfo {
+            relay: "colab-rclone".to_string(),
+            target: self.remote_path(target),
+            size: target.expected_size,
+            ranged: true,
+            note: "rclone remote staging/pull".to_string(),
+        })
+    }
+
+    pub async fn pull(
+        &self,
+        target: &SourceTarget,
+        output: &Path,
+        chunk_mib: usize,
+        concurrency: usize,
+        retries: usize,
+    ) -> Result<DownloadReport> {
+        let dest = if output.is_absolute() {
+            output.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(output)
+        };
+        if dest.exists() || std::fs::symlink_metadata(&dest).is_ok() {
+            return Err(DrillError::Download(format!(
+                "目标已存在，拒绝覆盖: {}",
+                dest.display()
+            )));
+        }
+        let parent = dest
+            .parent()
+            .ok_or_else(|| DrillError::Download(format!("目标父目录不存在: {}", dest.display())))?;
+        if !parent.is_dir() {
+            return Err(DrillError::Download(format!(
+                "目标父目录不存在: {}",
+                parent.display()
+            )));
+        }
+
+        let remote_src = self.remote_path(target);
+        let started = Instant::now();
+        let status = Command::new("rclone")
+            .args([
+                "copyto",
+                &remote_src,
+                &dest.to_string_lossy(),
+                "--multi-thread-streams",
+                &concurrency.to_string(),
+                "--retries",
+                &(retries + 1).max(1).to_string(),
+            ])
+            .status()
+            .map_err(|_| {
+                DrillError::Download(
+                    "本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone"
+                        .to_string(),
+                )
+            })?;
+        if !status.success() {
+            return Err(DrillError::Download(format!(
+                "rclone 拉取失败（exit {:?}）",
+                status.code()
+            )));
+        }
+
+        let actual_size = std::fs::metadata(&dest)?.len();
+        if let Some(exp) = target.expected_size {
+            if actual_size != exp {
+                return Err(DrillError::Download(format!(
+                    "rclone 文件大小不符：期望 {exp}，实际 {actual_size}"
+                )));
+            }
+        }
+        let dest_for_sha = dest.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&dest_for_sha))
+            .await
+            .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
+        if let Some(exp) = &target.expected_sha256 {
+            if actual_sha.to_ascii_lowercase() != exp.to_ascii_lowercase() {
+                return Err(DrillError::Download(format!(
+                    "rclone 文件 SHA-256 不符：期望 {exp}，实际 {actual_sha}"
+                )));
+            }
+        }
+
+        let elapsed = started.elapsed().as_secs_f64();
+        let r3 = (elapsed * 1000.0).round() / 1000.0;
+        let mbps = if elapsed > 0.0 {
+            Some(((actual_size as f64) / 1_000_000.0 / elapsed * 1000.0).round() / 1000.0)
+        } else {
+            None
+        };
+
+        Ok(DownloadReport {
+            output: dest.display().to_string(),
+            bytes: actual_size,
+            size_mb: ((actual_size as f64) / 1_000_000.0 * 1_000_000.0).round() / 1_000_000.0,
+            sha256: actual_sha,
+            expected_sha256_verified: target.expected_sha256.is_some(),
+            seconds_this_run: r3,
+            concurrency,
+            chunk_mib,
+            new_completed_bytes: actual_size,
+            resumed_bytes: 0,
+            download_mbps: mbps,
+            timings: DownloadTimings {
+                prepare_seconds: 0.0,
+                download_seconds: r3,
+                source_recheck_seconds: 0.0,
+                merge_verify_seconds: 0.0,
+                cleanup_seconds: 0.0,
+            },
+        })
+    }
+}
