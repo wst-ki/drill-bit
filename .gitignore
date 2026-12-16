@@ -1,0 +1,41 @@
+# Secrets: never commit to git
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+auth.json
+credentials*.json
+secrets/
+token.json
+*_token.json
+.dev.vars
+
+# Machine-local, runtime outputs, and build artifacts
+.local/
+scratch/
+tmp/
+outputs/
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+node_modules/
+.wrangler/
+.DS_Store
+*.log
+
+# Large local data
+data/
+!data/README.md
+
+# Dedicated private workspace & local planning notes (never tracked in public git)
+private/
+plan/
+plans/
+docs/讨论/
+docs/对话/
+docs/参考文献/
+docs/README.md
