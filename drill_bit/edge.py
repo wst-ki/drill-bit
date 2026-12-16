@@ -97,7 +97,7 @@ def probe_edge_candidates(
         except DownloadError as exc:
             return EdgeProbeResult(ip=ip, ok=False, status=0, latency_ms=None, error=str(exc))
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
-        ok = resp.rc == 0 and 200 <= resp.status < 500
+        ok = resp.rc == 0 and 200 <= resp.status < 400
         err = "" if ok else f"rc={resp.rc}, status={resp.status}"
         return EdgeProbeResult(ip=ip, ok=ok, status=resp.status, latency_ms=elapsed_ms if ok else None, error=err)
 

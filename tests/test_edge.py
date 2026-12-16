@@ -81,6 +81,37 @@ class EdgeSelectionTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_edge_rejects_403_in_favor_of_200(self):
+        class StatusHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                code = 403 if self.path == "/blocked" else 200
+                self.send_response(code)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://localhost:{srv.server_address[1]}"
+        try:
+            ranked_403 = probe_edge_candidates(
+                base,
+                ["127.0.0.1"],
+                probe_path="/blocked",
+                timeout=2,
+                allow_http=True,
+                engine="stdlib",
+            )
+            self.assertFalse(ranked_403[0].ok)
+            self.assertEqual(ranked_403[0].status, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_all_unreachable_raises(self):
         port = _free_unused_port()
         with self.assertRaises(DownloadError):
