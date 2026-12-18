@@ -2,6 +2,7 @@
   "default_relay": "cf-proxy",
   "chunk_mib": "auto",
   "concurrency": 4,
+  "edge_race": true,
   "max_r2_inflight_gib": 5.0,
   "retries": 2,
   "timeout_seconds": 300,
@@ -10,11 +11,13 @@
   "relays": {
     "cf-r2": {
       "worker_url": "https://your-worker.example.com",
+      "token_file": "~/.config/drill-bit/transit.token",
       "token_env": "DRILL_CF_TOKEN",
       "resolve_ip": null
     },
     "cf-proxy": {
       "worker_url": "https://your-worker.example.com",
+      "token_file": "~/.config/drill-bit/transit.token",
       "token_env": "DRILL_CF_TOKEN",
       "resolve_ip": null
     },
@@ -26,8 +29,8 @@
     },
     "colab-rclone": {
       "rclone_remote": "onedrive:remote-sensing-staging",
-      "pull_via": "openlist",
-      "openlist_prefix": "/onedrive/remote-sensing-staging"
+      "pull_via": "rclone",
+      "openlist_prefix": null
     }
   }
 }

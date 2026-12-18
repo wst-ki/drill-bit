@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use reqwest::Method;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::client::{
-    fetch_http_range_part, probe_http_range, resolve_chunk_mib, run_chunked_download, sha256_file,
-    DownloadReport, DownloadTimings, HttpClient, PartFetchFn,
+    fetch_http_range_to_offset, probe_http_range, resolve_chunk_mib,
+    run_chunked_download_with_options, sha256_file, ChunkedDownloadOptions, DirectPartFetchFn,
+    DownloadReport, DownloadTimings, EdgeIpGetter, EdgeIpRotator, HttpClient,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
@@ -126,6 +128,7 @@ pub async fn download_single_stream(
         concurrency: 1,
         chunk_mib: 0,
         chunk_mode: "single-stream".to_string(),
+        storage_mode: "single-stream".to_string(),
         new_completed_bytes: actual_size,
         resumed_bytes: 0,
         download_mbps: mbps,
@@ -168,6 +171,22 @@ impl DirectRelay {
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
+        self.pull_with_options(target, output, chunk_mib, concurrency, retries, "auto", None, "")
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pull_with_options(
+        &self,
+        target: &SourceTarget,
+        output: &Path,
+        chunk_mib: Option<usize>,
+        concurrency: usize,
+        retries: usize,
+        storage_mode: &str,
+        shared_semaphore: Option<Arc<Semaphore>>,
+        progress_prefix: &str,
+    ) -> Result<DownloadReport> {
         if target.kind != TargetKind::Http {
             return Err(DrillError::Download("direct 模块仅支持 HTTP(S) URL".to_string()));
         }
@@ -201,37 +220,55 @@ impl DirectRelay {
         let http = self.http.clone();
         let url = target.source.clone();
         let hdrs = target.headers.clone();
-        let fetch_part: PartFetchFn = Arc::new(move |_idx, start, end, count, part_path| {
-            let http = http.clone();
-            let url = url.clone();
-            let hdrs = hdrs.clone();
-            Box::pin(async move {
-                fetch_http_range_part(
-                    &http,
-                    &url,
-                    start,
-                    end,
-                    count,
-                    size,
-                    &part_path,
-                    Some(&hdrs),
-                )
-                .await
-            })
-        });
+        let fetch_direct: DirectPartFetchFn = Arc::new(
+            move |_idx, start, end, count, data_path, offset, written_out, on_bytes| {
+                let http = http.clone();
+                let url = url.clone();
+                let hdrs = hdrs.clone();
+                Box::pin(async move {
+                    fetch_http_range_to_offset(
+                        &http,
+                        &url,
+                        start,
+                        end,
+                        count,
+                        size,
+                        &data_path,
+                        offset,
+                        Some(&hdrs),
+                        Some(written_out.as_ref()),
+                        Some(on_bytes.as_ref()),
+                    )
+                    .await
+                })
+            },
+        );
+        let http_ip = self.http.clone();
+        let get_edge_ip: EdgeIpGetter = Arc::new(move || http_ip.current_edge_ip());
+        let http_rot = self.http.clone();
+        let on_retry_rotate: EdgeIpRotator =
+            Arc::new(move |failed| http_rot.rotate_edge_ip(failed));
 
-        run_chunked_download(
+        run_chunked_download_with_options(
             output,
             size,
             identity,
-            fetch_part,
             eff_chunk_mib,
             chunk_mode,
             concurrency,
             retries,
-            None,
-            target.expected_sha256.as_deref(),
-            None,
+            ChunkedDownloadOptions {
+                storage_mode: storage_mode.to_string(),
+                fetch_part: None,
+                fetch_part_direct: Some(fetch_direct),
+                shared_semaphore,
+                progress_prefix: progress_prefix.to_string(),
+                get_edge_ip: Some(get_edge_ip),
+                on_retry_rotate: Some(on_retry_rotate),
+                recheck_source: None,
+                expected_sha256: target.expected_sha256.clone(),
+                on_complete_cleanup: None,
+            },
         )
         .await
     }

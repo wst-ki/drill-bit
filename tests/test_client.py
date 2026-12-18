@@ -13,6 +13,7 @@ from pathlib import Path
 from drill_bit.client import (
     DownloadError,
     HttpClient,
+    _RetryablePartError,
     choose_adaptive_chunk_mib,
     resolve_chunk_mib,
     run_chunked_download,
@@ -125,8 +126,12 @@ class ClientEngineTests(unittest.TestCase):
                     retries=0,
                 )
             folder = out.parent / f".{out.name}.drill-parts"
-            self.assertTrue((folder / "000000.part").is_file())
-            self.assertFalse((folder / "000001.part").exists())
+            state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["storage"], "direct")
+            self.assertTrue((folder / "data.downloading").is_file())
+            self.assertEqual((folder / "data.downloading").stat().st_size, len(payload))
+            self.assertIn("0", state["completed"])
+            self.assertNotIn("1", state["completed"])
 
             report = run_chunked_download(
                 output=out,
@@ -139,10 +144,167 @@ class ClientEngineTests(unittest.TestCase):
                 expected_sha256=expected_sha,
             )
             self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(report["storage_mode"], "direct")
             self.assertEqual(report["resumed_bytes"], 1024 * 1024)
             self.assertEqual(report["new_completed_bytes"], 512 * 1024)
             # Part 0 must not be re-downloaded on resume
             self.assertEqual(calls.count(0), 1)
+
+    def test_resume_legacy_parts_checkpoint(self):
+        payload = b"L" * (1024 * 1024) + b"M" * (512 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        part0 = payload[: 1024 * 1024]
+        part0_sha = hashlib.sha256(part0).hexdigest()
+        calls: list[int] = []
+
+        def fetch(idx, start, end, count, target):
+            calls.append(idx)
+            target.write_bytes(payload[start : end + 1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "legacy_v02.tif"
+            folder = out.parent / f".{out.name}.drill-parts"
+            folder.mkdir(mode=0o700)
+            (folder / "000000.part").write_bytes(part0)
+            identity = {"relay": "direct", "url": "https://example.org/legacy_v02.tif", "size": len(payload)}
+            legacy_state = {
+                "version": 1,
+                "identity": identity,
+                "size": len(payload),
+                "chunk_bytes": 1024 * 1024,
+                "completed": {"0": {"bytes": len(part0), "sha256": part0_sha}},
+            }
+            (folder / "state.json").write_text(json.dumps(legacy_state), encoding="utf-8")
+
+            report = run_chunked_download(
+                output=out,
+                total_size=len(payload),
+                identity=identity,
+                fetch_part=fetch,
+                chunk_mib=1,
+                concurrency=1,
+                retries=0,
+                expected_sha256=expected_sha,
+            )
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(report["storage_mode"], "parts")
+            self.assertEqual(report["resumed_bytes"], len(part0))
+            self.assertEqual(calls, [1])
+
+    def test_intra_chunk_range_resume_curl_and_stdlib(self):
+        payload = bytes((i * 31 + 7) % 256 for i in range(1024 * 1024))
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        cut = 400 * 1024
+        seen_ranges: list[str] = []
+        lock = threading.Lock()
+        first_drop_done = {"flag": False}
+
+        class PartialDropHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                rng = self.headers.get("Range") or ""
+                with lock:
+                    seen_ranges.append(rng)
+                m = re.match(r"^bytes=(\d+)-(\d+)$", rng)
+                if not m:
+                    self.send_response(416)
+                    self.end_headers()
+                    return
+                start, end = int(m.group(1)), min(int(m.group(2)), len(payload) - 1)
+                if start == 0 and end == 0:
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes 0-0/{len(payload)}")
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(payload[:1])
+                    return
+                chunk = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                should_drop = False
+                with lock:
+                    if not first_drop_done["flag"] and start == 0:
+                        first_drop_done["flag"] = True
+                        should_drop = True
+                if should_drop:
+                    self.wfile.write(chunk[:cut])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(chunk)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PartialDropHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            for engine in ("curl", "stdlib"):
+                with lock:
+                    seen_ranges.clear()
+                    first_drop_done["flag"] = False
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / f"intra_{engine}.tif"
+                    relay = DirectRelay(HttpClient(allow_http=True, engine=engine, timeout=10))
+                    report = relay.pull(
+                        SourceTarget(kind="http", source=f"{base}/intra.tif", expected_sha256=expected_sha),
+                        out,
+                        chunk_mib=1,
+                        concurrency=1,
+                        retries=2,
+                    )
+                    self.assertEqual(out.read_bytes(), payload)
+                    self.assertEqual(report["sha256"], expected_sha)
+                    self.assertEqual(report["storage_mode"], "direct")
+                    self.assertIn(f"bytes={cut}-{len(payload) - 1}", seen_ranges)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_edge_failover_rotation_on_stall(self):
+        client = HttpClient(edge_ips=["104.18.32.7", "172.67.68.1", "141.101.115.1"], engine="stdlib")
+        self.assertEqual(client.current_edge_ip(), "104.18.32.7")
+        # Two workers reporting the same failed IP only rotate once.
+        self.assertEqual(client.rotate_edge_ip("104.18.32.7"), "172.67.68.1")
+        self.assertIsNone(client.rotate_edge_ip("104.18.32.7"))
+        self.assertEqual(client.current_edge_ip(), "172.67.68.1")
+
+        pool_client = HttpClient(edge_ips=["104.18.32.7", "172.67.68.1"], engine="stdlib")
+        payload = b"F" * 65536
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        seen_ips: list[str | None] = []
+
+        def fetch_direct(_idx, start, end, count, data_path, offset, on_bytes):
+            ip = pool_client.current_edge_ip()
+            seen_ips.append(ip)
+            if ip == "104.18.32.7":
+                raise _RetryablePartError("simulated stall on first edge IP")
+            with data_path.open("r+b") as fh:
+                fh.seek(offset)
+                fh.write(payload[start : end + 1])
+            if on_bytes:
+                on_bytes(count)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "failover.bin"
+            report = run_chunked_download(
+                output=out,
+                total_size=len(payload),
+                identity={"url": "https://example.org/failover.bin", "size": len(payload)},
+                fetch_part_direct=fetch_direct,
+                chunk_mib=1,
+                concurrency=1,
+                retries=2,
+                get_edge_ip=pool_client.current_edge_ip,
+                on_retry_rotate=pool_client.rotate_edge_ip,
+                expected_sha256=expected_sha,
+            )
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(report["sha256"], expected_sha)
+            self.assertEqual(seen_ips, ["104.18.32.7", "172.67.68.1"])
 
     def test_max_bytes_overflow_rejected(self):
         payload = b"X" * (200 * 1024)

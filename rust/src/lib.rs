@@ -6,4 +6,5 @@ pub mod edge;
 pub mod error;
 pub mod manifest;
 pub mod relays;
+pub mod setup;
 pub mod source;

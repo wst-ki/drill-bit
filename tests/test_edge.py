@@ -67,20 +67,21 @@ class EdgeSelectionTests(unittest.TestCase):
             self.assertFalse(ranked[1].ok)
 
             # CLI edge-check smoke
-            rc = cli_main(
-                [
-                    "edge-check",
-                    "--base-url",
-                    base_url,
-                    "--candidate",
-                    "127.0.0.1",
-                    "--timeout",
-                    "2",
-                    "--allow-http",
-                    "--engine",
-                    "stdlib",
-                ]
-            )
+            with patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}):
+                rc = cli_main(
+                    [
+                        "edge-check",
+                        "--base-url",
+                        base_url,
+                        "--candidate",
+                        "127.0.0.1",
+                        "--timeout",
+                        "2",
+                        "--allow-http",
+                        "--engine",
+                        "stdlib",
+                    ]
+                )
             self.assertEqual(rc, 0)
         finally:
             srv.shutdown()
@@ -207,7 +208,7 @@ class EdgeSelectionTests(unittest.TestCase):
                 tok_file = Path(tmp) / "tok"
                 tok_file.write_text("edge-secret", encoding="utf-8")
                 buf = io.StringIO()
-                with redirect_stdout(buf):
+                with patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}), redirect_stdout(buf):
                     rc = cli_main(
                         [
                             "edge-check",

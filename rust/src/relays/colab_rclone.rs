@@ -76,16 +76,19 @@ pub fn generate_colab_stage_bundle(
         .map(|p| format!(" --openlist-prefix {p}"))
         .unwrap_or_default();
     let cmd_hint = format!(
-        "python3 drill_stage.py --urls-file urls.txt --remote {rclone_remote}{prefix_flag} --manifest-out staged_manifest.json"
+        "python3 drill_stage.py --urls-file urls.txt --remote {rclone_remote}{prefix_flag} --workers 2 --skip-existing --sync-remote-manifest --continue-on-error --manifest-out staged_manifest.json"
     );
+    let colab_url = "https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb";
     let pull_hint = if openlist_prefix.is_some() {
-        "drill pull --relay openlist --base-url https://your-openlist.example.com --password-file ~/.config/drill-bit/openlist.pass --list staged_manifest.json --out-dir ./downloads\n".to_string()
+        "drill pull --relay openlist --base-url https://your-openlist.example.com --password-file ~/.config/drill-bit/openlist.pass --edge-race --list staged_manifest.json --out-dir ./downloads --skip-existing --file-concurrency 2\n".to_string()
     } else {
-        format!("drill pull --relay colab-rclone --rclone-remote {rclone_remote} --list staged_manifest.json --out-dir ./downloads\n")
+        format!("drill pull --relay colab-rclone --rclone-remote {rclone_remote} --list staged_manifest.json --out-dir ./downloads --skip-existing --file-concurrency 2 --concurrency 4\n")
     };
     let instructions_path = abs_dest.join("RUN_IN_COLAB.md");
     let instructions = format!(
         "# Colab Stage 操作步骤\n\n\
+        > **推荐一键方式**：打开 [{colab_url}]({colab_url})，按表单上传 `urls.txt`（或 `stage_plan.json`）并运行即可。\n\n\
+        ## 手动方式\n\n\
         1. 将 `urls.txt` 与 `drill_stage.py` 上传至 Colab（确保已在 Colab 配置好 `rclone`）。\n\
         2. 在 Colab Notebook cell 中运行：\n\n\
         ```bash\n\
@@ -295,6 +298,7 @@ impl ColabRcloneRelay {
             concurrency,
             chunk_mib: chunk_mib.unwrap_or(0),
             chunk_mode: "rclone".to_string(),
+            storage_mode: "rclone".to_string(),
             new_completed_bytes: actual_size,
             resumed_bytes: 0,
             download_mbps: mbps,

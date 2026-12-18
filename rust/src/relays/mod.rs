@@ -5,8 +5,10 @@ pub mod direct;
 pub mod openlist;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::client::DownloadReport;
 use crate::error::Result;
@@ -40,6 +42,7 @@ impl RelayKind {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn pull(
         &self,
         target: &SourceTarget,
@@ -47,19 +50,62 @@ impl RelayKind {
         chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
+        storage_mode: &str,
+        shared_semaphore: Option<Arc<Semaphore>>,
+        progress_prefix: &str,
     ) -> Result<DownloadReport> {
         match self {
             RelayKind::Direct(r) => {
-                r.pull(target, output, chunk_mib, concurrency, retries).await
+                r.pull_with_options(
+                    target,
+                    output,
+                    chunk_mib,
+                    concurrency,
+                    retries,
+                    storage_mode,
+                    shared_semaphore,
+                    progress_prefix,
+                )
+                .await
             }
             RelayKind::CfProxy(r) => {
-                r.pull(target, output, chunk_mib, concurrency, retries).await
+                r.pull_with_options(
+                    target,
+                    output,
+                    chunk_mib,
+                    concurrency,
+                    retries,
+                    storage_mode,
+                    shared_semaphore,
+                    progress_prefix,
+                )
+                .await
             }
             RelayKind::CfR2(r) => {
-                r.pull(target, output, chunk_mib, concurrency, retries).await
+                r.pull_with_options(
+                    target,
+                    output,
+                    chunk_mib,
+                    concurrency,
+                    retries,
+                    storage_mode,
+                    shared_semaphore,
+                    progress_prefix,
+                )
+                .await
             }
             RelayKind::OpenList(r) => {
-                r.pull(target, output, chunk_mib, concurrency, retries).await
+                r.pull_with_options(
+                    target,
+                    output,
+                    chunk_mib,
+                    concurrency,
+                    retries,
+                    storage_mode,
+                    shared_semaphore,
+                    progress_prefix,
+                )
+                .await
             }
             RelayKind::ColabRclone(r) => {
                 r.pull(target, output, chunk_mib, concurrency, retries).await

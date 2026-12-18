@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from typing import Callable
 
 from ..client import (
     DownloadError,
@@ -102,6 +103,9 @@ class CfR2Relay(RelayAdapter):
         chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
+        storage_mode: str = "auto",
+        shared_semaphore: threading.Semaphore | None = None,
+        progress_prefix: str = "",
     ) -> dict:
         if target.kind != "http":
             raise DownloadError("cf-r2 仅支持 HTTP(S) URL")
@@ -133,7 +137,15 @@ class CfR2Relay(RelayAdapter):
             "chunk_mib": eff_chunk_mib,
         }
 
-        def fetch_r2_part(index: int, _start: int, _end: int, count: int, pending_path: Path) -> None:
+        def fetch_r2_part_direct(
+            index: int,
+            _req_start: int,
+            _end: int,
+            count: int,
+            data_path: Path,
+            target_offset: int,
+            on_bytes: Callable[[int], None] | None,
+        ) -> None:
             r2_slots.acquire()
             staged_in_r2 = False
             try:
@@ -152,12 +164,16 @@ class CfR2Relay(RelayAdapter):
                     raise DownloadError(f"R2 写入分块 {index} 失败：HTTP {post_resp.status}")
                 staged_in_r2 = True
 
+                # R2 part endpoint returns full part (HTTP 200), so always stream to chunk start without partial offset persistence.
                 get_resp = self.http.request(
                     f"{self.base}/transfer/{job_id}/part/{index}",
                     method="GET",
-                    target=pending_path,
+                    target=data_path,
+                    target_offset=target_offset,
                     headers=self._auth_headers(),
+                    expected_status=200,
                     max_bytes=count,
+                    on_bytes=on_bytes,
                 )
                 if get_resp.rc != 0 or get_resp.status != 200:
                     if get_resp.status == 429 or get_resp.status >= 500 or get_resp.rc != 0:
@@ -165,8 +181,8 @@ class CfR2Relay(RelayAdapter):
                             f"R2 读取分块 {index} 临时失败：HTTP {get_resp.status}，code {get_resp.rc}"
                         )
                     raise DownloadError(f"R2 读取分块 {index} 失败：HTTP {get_resp.status}")
-                if not pending_path.is_file() or pending_path.stat().st_size != count:
-                    raise _RetryablePartError(f"R2 分块 {index} 落盘字节数不符")
+                if get_resp.bytes_written != count:
+                    raise _RetryablePartError(f"R2 分块 {index} 落盘字节数不符（{get_resp.bytes_written}/{count}）")
             finally:
                 if staged_in_r2:
                     self._delete_part(job_id, index)
@@ -176,11 +192,16 @@ class CfR2Relay(RelayAdapter):
             output=output,
             total_size=size,
             identity=identity,
-            fetch_part=fetch_r2_part,
+            fetch_part_direct=fetch_r2_part_direct,
             chunk_mib=eff_chunk_mib,
             chunk_mode=chunk_mode,
+            storage_mode=storage_mode,
             concurrency=concurrency,
             retries=retries,
+            shared_semaphore=shared_semaphore,
+            progress_prefix=progress_prefix,
+            get_edge_ip=self.http.current_edge_ip,
+            on_retry_rotate=self.http.rotate_edge_ip,
             expected_sha256=target.expected_sha256,
             on_complete_cleanup=lambda: self._delete_job(job_id),
         )

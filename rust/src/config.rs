@@ -3,7 +3,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{DrillError, Result};
 
@@ -74,11 +74,24 @@ impl<'de> Deserialize<'de> for ChunkSizeSetting {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+impl Serialize for ChunkSizeSetting {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            ChunkSizeSetting::Auto => serializer.serialize_str("auto"),
+            ChunkSizeSetting::Fixed(n) => serializer.serialize_u64(*n as u64),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct AppConfig {
     pub default_relay: Option<String>,
     pub chunk_mib: Option<ChunkSizeSetting>,
     pub concurrency: Option<usize>,
+    pub edge_race: Option<bool>,
     pub max_r2_inflight_gib: Option<f64>,
     pub retries: Option<usize>,
     pub timeout_seconds: Option<u64>,
@@ -88,9 +101,10 @@ pub struct AppConfig {
     pub relays: HashMap<String, RelayConfig>,
 }
 
-#[derive(Debug, Default, Deserialize, Clone)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
 pub struct RelayConfig {
     pub worker_url: Option<String>,
+    pub token_file: Option<String>,
     pub token_env: Option<String>,
     pub resolve_ip: Option<String>,
     pub base_url: Option<String>,
@@ -98,6 +112,7 @@ pub struct RelayConfig {
     pub password_file: Option<String>,
     pub rclone_remote: Option<String>,
     pub openlist_prefix: Option<String>,
+    pub pull_via: Option<String>,
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -112,6 +127,10 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+pub fn default_config_path() -> PathBuf {
+    expand_tilde(Path::new("~/.config/drill-bit/config.json"))
 }
 
 pub fn load_json_config(path: Option<&Path>) -> Result<AppConfig> {
@@ -129,6 +148,26 @@ pub fn load_json_config(path: Option<&Path>) -> Result<AppConfig> {
         .map_err(|_| DrillError::Config(format!("无法读取配置文件: {}", expanded.display())))?;
     serde_json::from_str(&text)
         .map_err(|_| DrillError::Config(format!("无法解析配置文件: {}", expanded.display())))
+}
+
+pub fn load_effective_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
+    if let Some(p) = explicit_path {
+        return load_json_config(Some(p));
+    }
+    if std::env::var("DRILL_NO_DEFAULT_CONFIG").ok().as_deref() == Some("1") {
+        return Ok(AppConfig::default());
+    }
+    if let Ok(env_cfg) = std::env::var("DRILL_CONFIG") {
+        let trimmed = env_cfg.trim();
+        if !trimmed.is_empty() {
+            return load_json_config(Some(Path::new(trimmed)));
+        }
+    }
+    let def_path = default_config_path();
+    if def_path.is_file() {
+        return load_json_config(Some(&def_path));
+    }
+    Ok(AppConfig::default())
 }
 
 pub fn read_secret(

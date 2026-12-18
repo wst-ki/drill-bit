@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Certificate, Method};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
@@ -26,18 +27,20 @@ pub struct HttpResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub data: Option<Vec<u8>>,
+    pub bytes_written: u64,
 }
 
 #[derive(Clone)]
 pub struct HttpClient {
-    resolve_ip: Option<IpAddr>,
+    edge_pool: Arc<Vec<IpAddr>>,
+    edge_index: Arc<AtomicUsize>,
     timeout: u64,
     low_speed_limit: u64,
     low_speed_time: u64,
     ca_cert: Option<Certificate>,
     allow_http: bool,
     follow_redirects: bool,
-    clients: Arc<Mutex<HashMap<(String, u16), reqwest::Client>>>,
+    clients: Arc<Mutex<HashMap<(String, u16, Option<IpAddr>), reqwest::Client>>>,
 }
 
 impl HttpClient {
@@ -50,17 +53,44 @@ impl HttpClient {
         allow_http: bool,
         follow_redirects: bool,
     ) -> Result<Self> {
+        let pool: Vec<String> = match resolve_ip {
+            Some(raw) => vec![raw.to_string()],
+            None => Vec::new(),
+        };
+        Self::new_with_edge_pool(
+            &pool,
+            timeout,
+            low_speed_limit,
+            low_speed_time,
+            ca_file,
+            allow_http,
+            follow_redirects,
+        )
+    }
+
+    pub fn new_with_edge_pool(
+        edge_ips: &[String],
+        timeout: u64,
+        low_speed_limit: u64,
+        low_speed_time: u64,
+        ca_file: Option<&Path>,
+        allow_http: bool,
+        follow_redirects: bool,
+    ) -> Result<Self> {
         if timeout == 0 {
             return Err(DrillError::Download("timeout 必须大于 0".to_string()));
         }
-        let ip = match resolve_ip {
-            Some(raw) => Some(
-                raw.trim()
-                    .parse::<IpAddr>()
-                    .map_err(|_| DrillError::Download(format!("无效的入口 IP 地址: {raw}")))?,
-            ),
-            None => None,
-        };
+        let mut parsed_pool: Vec<IpAddr> = Vec::new();
+        let mut seen: HashSet<IpAddr> = HashSet::new();
+        for raw in edge_ips {
+            let ip = raw
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|_| DrillError::Download(format!("无效的入口 IP 地址: {raw}")))?;
+            if seen.insert(ip) {
+                parsed_pool.push(ip);
+            }
+        }
         let ca_cert = match ca_file {
             Some(p) => {
                 let expanded = crate::config::expand_tilde(p);
@@ -75,7 +105,8 @@ impl HttpClient {
             None => None,
         };
         Ok(Self {
-            resolve_ip: ip,
+            edge_pool: Arc::new(parsed_pool),
+            edge_index: Arc::new(AtomicUsize::new(0)),
             timeout,
             low_speed_limit,
             low_speed_time,
@@ -86,11 +117,45 @@ impl HttpClient {
         })
     }
 
-    async fn client_for(&self, host: &str, port: u16) -> Result<reqwest::Client> {
-        let key = if self.resolve_ip.is_some() {
-            (host.to_string(), port)
+    pub fn current_edge_ip(&self) -> Option<IpAddr> {
+        if self.edge_pool.is_empty() {
+            return None;
+        }
+        let idx = self.edge_index.load(Ordering::Relaxed) % self.edge_pool.len();
+        Some(self.edge_pool[idx])
+    }
+
+    pub fn edge_pool(&self) -> &[IpAddr] {
+        &self.edge_pool
+    }
+
+    pub fn rotate_edge_ip(&self, failed_ip: Option<IpAddr>) -> Option<IpAddr> {
+        let len = self.edge_pool.len();
+        if len <= 1 {
+            return None;
+        }
+        let cur_idx = self.edge_index.load(Ordering::Acquire) % len;
+        let cur_ip = self.edge_pool[cur_idx];
+        if let Some(fail) = failed_ip {
+            if cur_ip != fail {
+                return None;
+            }
+        }
+        let next_idx = (cur_idx + 1) % len;
+        match self
+            .edge_index
+            .compare_exchange(cur_idx, next_idx, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Some(self.edge_pool[next_idx]),
+            Err(_) => None,
+        }
+    }
+
+    async fn client_for(&self, host: &str, port: u16, active_ip: Option<IpAddr>) -> Result<reqwest::Client> {
+        let key = if active_ip.is_some() {
+            (host.to_string(), port, active_ip)
         } else {
-            (String::new(), 0)
+            (String::new(), 0, None)
         };
         let mut guard = self.clients.lock().await;
         if let Some(c) = guard.get(&key) {
@@ -108,7 +173,7 @@ impl HttpClient {
         if let Some(cert) = &self.ca_cert {
             builder = builder.add_root_certificate(cert.clone());
         }
-        if let Some(ip) = self.resolve_ip {
+        if let Some(ip) = active_ip {
             builder = builder.resolve(host, SocketAddr::new(ip, port));
         }
         let built = builder
@@ -118,6 +183,7 @@ impl HttpClient {
         Ok(built)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn request(
         &self,
         url_str: &str,
@@ -146,7 +212,8 @@ impl HttpClient {
             .port_or_known_default()
             .unwrap_or(if parsed.scheme() == "http" { 80 } else { 443 });
 
-        let client = self.client_for(host, port).await?;
+        let active_ip = self.current_edge_ip();
+        let client = self.client_for(host, port, active_ip).await?;
         let actual_method = if json_payload.is_some() && method == Method::GET {
             Method::POST
         } else {
@@ -191,16 +258,18 @@ impl HttpClient {
                 status,
                 headers: resp_headers,
                 data: None,
+                bytes_written: 0,
             });
         }
 
-        if let Some(cl_raw) = resp_headers.get("content-length") {
-            if let Ok(cl) = cl_raw.parse::<u64>() {
-                if cl > max_bytes {
-                    return Err(DrillError::Download(format!(
-                        "响应长度 {cl} 超过上限 {max_bytes}"
-                    )));
-                }
+        let expected_cl = resp_headers
+            .get("content-length")
+            .and_then(|s| s.parse::<u64>().ok());
+        if let Some(cl) = expected_cl {
+            if cl > max_bytes {
+                return Err(DrillError::Download(format!(
+                    "响应长度 {cl} 超过上限 {max_bytes}"
+                )));
             }
         }
 
@@ -263,11 +332,212 @@ impl HttpClient {
         if let Some(mut f) = file_out {
             f.flush().await?;
         }
+        if !probe_mode {
+            if let Some(cl) = expected_cl {
+                if total < cl {
+                    return Err(DrillError::Retryable(format!(
+                        "响应流提前结束（{total}/{cl} B）"
+                    )));
+                }
+            }
+        }
 
         Ok(HttpResponse {
             status,
             headers: resp_headers,
             data: if target.is_some() { None } else { Some(mem_out) },
+            bytes_written: total,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_to_offset(
+        &self,
+        url_str: &str,
+        method: Method,
+        target: &Path,
+        target_offset: u64,
+        headers: Option<&HashMap<String, String>>,
+        byte_range: Option<&str>,
+        expected_status: Option<u16>,
+        expected_content_range: Option<&str>,
+        max_bytes: u64,
+        written_out: Option<&AtomicU64>,
+        on_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+    ) -> Result<HttpResponse> {
+        if max_bytes == 0 {
+            return Err(DrillError::Download("响应大小上限必须大于零".to_string()));
+        }
+        if let Some(w) = written_out {
+            w.store(0, Ordering::Release);
+        }
+        let parsed = Url::parse(url_str)
+            .map_err(|_| DrillError::Download("无效的请求 URL".to_string()))?;
+        let scheme_ok =
+            parsed.scheme() == "https" || (self.allow_http && parsed.scheme() == "http");
+        if !scheme_ok {
+            return Err(DrillError::Download("不支持的 URL 协议".to_string()));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| DrillError::Download("URL 缺少主机名".to_string()))?;
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "http" { 80 } else { 443 });
+
+        let active_ip = self.current_edge_ip();
+        let client = self.client_for(host, port, active_ip).await?;
+        let mut req = client.request(method, url_str);
+        if let Some(hdrs) = headers {
+            let mut hmap = HeaderMap::new();
+            for (k, v) in hdrs {
+                let name = HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|_| DrillError::Download(format!("无效请求头名称: {k}")))?;
+                let val = HeaderValue::from_str(v)
+                    .map_err(|_| DrillError::Download(format!("无效请求头值: {k}")))?;
+                hmap.insert(name, val);
+            }
+            req = req.headers(hmap);
+        }
+        if let Some(r) = byte_range {
+            req = req.header("Range", format!("bytes={r}"));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(self.timeout);
+        let send_wait = deadline.saturating_duration_since(Instant::now());
+        let mut resp = tokio::time::timeout(send_wait, req.send())
+            .await
+            .map_err(|_| DrillError::Retryable("请求超时（等待响应头）".to_string()))?
+            .map_err(|e| DrillError::Retryable(format!("网络请求失败: {e}")))?;
+
+        let status = resp.status().as_u16();
+        let mut resp_headers = HashMap::new();
+        for (k, v) in resp.headers() {
+            if let Ok(val) = v.to_str() {
+                resp_headers.insert(k.as_str().to_ascii_lowercase(), val.trim().to_string());
+            }
+        }
+
+        // Validate status and Content-Range strictly before opening/writing target.
+        if let Some(exp_status) = expected_status {
+            if status != exp_status {
+                if status == 429 || status >= 500 {
+                    return Err(DrillError::Retryable(format!(
+                        "分块传输临时失败（HTTP {status}）"
+                    )));
+                }
+                return Err(DrillError::Download(format!(
+                    "分块传输失败（HTTP {status}）；保留 checkpoint"
+                )));
+            }
+        }
+        if let Some(exp_cr) = expected_content_range {
+            if resp_headers.get("content-range").map(String::as_str) != Some(exp_cr) {
+                return Err(DrillError::Download(
+                    "响应 Content-Range 与请求分片不符".to_string(),
+                ));
+            }
+        }
+
+        let expected_cl = resp_headers
+            .get("content-length")
+            .and_then(|s| s.parse::<u64>().ok());
+        if let Some(cl) = expected_cl {
+            if cl > max_bytes {
+                return Err(DrillError::Download(format!(
+                    "响应长度 {cl} 超过上限 {max_bytes}"
+                )));
+            }
+        }
+
+        let std_file = OpenOptions::new().read(true).write(true).open(target)?;
+        let mut file_out = tokio::fs::File::from_std(std_file);
+        file_out.seek(SeekFrom::Start(target_offset)).await?;
+
+        let mut total: u64 = 0;
+        let mut window_bytes: u64 = 0;
+        let mut window_started = Instant::now();
+        let enforce_stall = self.low_speed_limit > 0 && self.low_speed_time > 0;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = file_out.flush().await;
+                return Err(DrillError::Retryable("请求超过最大耗时限制".to_string()));
+            }
+            let step_wait = if enforce_stall {
+                remaining.min(Duration::from_secs(self.low_speed_time.max(1)))
+            } else {
+                remaining
+            };
+
+            let chunk = match tokio::time::timeout(step_wait, resp.chunk()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    let _ = file_out.flush().await;
+                    return Err(DrillError::Retryable(format!("流式读取异常: {e}")));
+                }
+                Err(_) => {
+                    let _ = file_out.flush().await;
+                    return Err(DrillError::Retryable("分块流读取低速停滞超时".to_string()));
+                }
+            };
+
+            let Some(bytes) = chunk else {
+                break;
+            };
+            let n = bytes.len() as u64;
+            if total + n > max_bytes {
+                let _ = file_out.flush().await;
+                return Err(DrillError::Download(format!(
+                    "响应字节数超过上限 {max_bytes}"
+                )));
+            }
+            file_out.write_all(&bytes).await?;
+            total += n;
+            if let Some(w) = written_out {
+                w.store(total, Ordering::Release);
+            }
+            if let Some(cb) = on_bytes {
+                cb(n);
+            }
+            if enforce_stall {
+                window_bytes += n;
+                let elapsed = window_started.elapsed().as_secs_f64();
+                if elapsed >= self.low_speed_time as f64 {
+                    if (window_bytes as f64) / elapsed < self.low_speed_limit as f64 {
+                        let _ = file_out.flush().await;
+                        return Err(DrillError::Retryable(
+                            "触发低速熔断：持续低于阈值".to_string(),
+                        ));
+                    }
+                    window_bytes = 0;
+                    window_started = Instant::now();
+                }
+            }
+        }
+
+        file_out.flush().await?;
+        drop(file_out);
+
+        if let Some(cl) = expected_cl {
+            if total < cl {
+                return Err(DrillError::Retryable(format!(
+                    "分块流提前结束（{total}/{cl} B），已保留块内进度"
+                )));
+            }
+        }
+        if expected_content_range.is_some() && total < max_bytes {
+            return Err(DrillError::Retryable(format!(
+                "分块流提前结束（{total}/{max_bytes} B），已保留块内进度"
+            )));
+        }
+
+        Ok(HttpResponse {
+            status,
+            headers: resp_headers,
+            data: None,
+            bytes_written: total,
         })
     }
 }
@@ -332,6 +602,7 @@ pub async fn probe_http_range(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_http_range_part(
     client: &HttpClient,
     url: &str,
@@ -376,6 +647,40 @@ pub async fn fetch_http_range_part(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_http_range_to_offset(
+    client: &HttpClient,
+    url: &str,
+    start: u64,
+    end: u64,
+    count: u64,
+    total_size: u64,
+    target: &Path,
+    target_offset: u64,
+    headers: Option<&HashMap<String, String>>,
+    written_out: Option<&AtomicU64>,
+    on_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+) -> Result<()> {
+    let range_str = format!("{start}-{end}");
+    let expected_cr = format!("bytes {start}-{end}/{total_size}");
+    client
+        .request_to_offset(
+            url,
+            Method::GET,
+            target,
+            target_offset,
+            headers,
+            Some(&range_str),
+            Some(206),
+            Some(&expected_cr),
+            count,
+            written_out,
+            on_bytes,
+        )
+        .await?;
+    Ok(())
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -390,6 +695,26 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+pub fn sha256_file_range(path: &Path, offset: u64, count: u64) -> Result<String> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut remaining = count;
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = f.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(DrillError::Download(format!(
+                "读取分块校验数据提前结束（offset={offset}, 剩余 {remaining}）"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PartRecord {
     bytes: u64,
@@ -397,12 +722,21 @@ struct PartRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct PartialRecord {
+    written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckpointState {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<String>,
     identity: serde_json::Value,
     size: u64,
     chunk_bytes: u64,
     completed: HashMap<String, PartRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial: Option<HashMap<String, PartialRecord>>,
 }
 
 fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -535,6 +869,7 @@ pub struct DownloadReport {
     pub concurrency: usize,
     pub chunk_mib: usize,
     pub chunk_mode: String,
+    pub storage_mode: String,
     pub new_completed_bytes: u64,
     pub resumed_bytes: u64,
     #[serde(rename = "download_MBps")]
@@ -547,10 +882,41 @@ pub struct DownloadReport {
 pub type PartFetchFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub type PartFetchFn =
     Arc<dyn Fn(usize, u64, u64, u64, PathBuf) -> PartFetchFuture + Send + Sync>;
+
+pub type DirectPartFetchFn = Arc<
+    dyn Fn(
+            usize,
+            u64,
+            u64,
+            u64,
+            PathBuf,
+            u64,
+            Arc<AtomicU64>,
+            Arc<dyn Fn(u64) + Send + Sync>,
+        ) -> PartFetchFuture
+        + Send
+        + Sync,
+>;
+
 pub type RecheckFuture = Pin<Box<dyn Future<Output = Result<Option<serde_json::Value>>> + Send>>;
 pub type RecheckFn = Box<dyn FnOnce() -> RecheckFuture + Send>;
 pub type CleanupFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type CleanupFn = Box<dyn FnOnce() -> CleanupFuture + Send>;
+pub type EdgeIpGetter = Arc<dyn Fn() -> Option<IpAddr> + Send + Sync>;
+pub type EdgeIpRotator = Arc<dyn Fn(Option<IpAddr>) -> Option<IpAddr> + Send + Sync>;
+
+pub struct ChunkedDownloadOptions {
+    pub storage_mode: String,
+    pub fetch_part: Option<PartFetchFn>,
+    pub fetch_part_direct: Option<DirectPartFetchFn>,
+    pub shared_semaphore: Option<Arc<Semaphore>>,
+    pub progress_prefix: String,
+    pub get_edge_ip: Option<EdgeIpGetter>,
+    pub on_retry_rotate: Option<EdgeIpRotator>,
+    pub recheck_source: Option<RecheckFn>,
+    pub expected_sha256: Option<String>,
+    pub on_complete_cleanup: Option<CleanupFn>,
+}
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
@@ -569,6 +935,212 @@ fn check_not_symlink(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "--".to_string();
+    }
+    let secs = seconds.round() as u64;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let (mins, rem_s) = (secs / 60, secs % 60);
+    if mins < 60 {
+        return format!("{mins}m{rem_s:02}s");
+    }
+    let (hrs, rem_m) = (mins / 60, mins % 60);
+    format!("{hrs}h{rem_m:02}m")
+}
+
+struct ProgressTracker {
+    total_size: u64,
+    total_parts: usize,
+    initial_done_bytes: u64,
+    live_bytes: AtomicU64,
+    done_parts: AtomicUsize,
+    enabled: bool,
+    started: Instant,
+    last_render_ms: AtomicU64,
+    line_active: AtomicBool,
+    get_edge_ip: Option<EdgeIpGetter>,
+}
+
+impl ProgressTracker {
+    fn new(
+        total_size: u64,
+        total_parts: usize,
+        initial_done_bytes: u64,
+        initial_done_parts: usize,
+        enabled: bool,
+        get_edge_ip: Option<EdgeIpGetter>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            total_size: total_size.max(1),
+            total_parts,
+            initial_done_bytes,
+            live_bytes: AtomicU64::new(0),
+            done_parts: AtomicUsize::new(initial_done_parts),
+            enabled,
+            started: Instant::now(),
+            last_render_ms: AtomicU64::new(0),
+            line_active: AtomicBool::new(false),
+            get_edge_ip,
+        })
+    }
+
+    fn add_bytes(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.live_bytes.fetch_add(delta, Ordering::Relaxed);
+        self.maybe_render(false);
+    }
+
+    fn sub_bytes(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let _ = self
+            .live_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
+    }
+
+    fn set_done_parts(&self, done_parts: usize, done_bytes: u64) {
+        self.done_parts.store(done_parts, Ordering::Relaxed);
+        let target_live = done_bytes.saturating_sub(self.initial_done_bytes);
+        let cur = self.live_bytes.load(Ordering::Relaxed);
+        if target_live > cur {
+            self.live_bytes.store(target_live, Ordering::Relaxed);
+        }
+        if self.enabled {
+            self.render(false);
+        }
+    }
+
+    fn maybe_render(&self, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        if !force {
+            let prev = self.last_render_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) < 200 {
+                return;
+            }
+            if self
+                .last_render_ms
+                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            self.last_render_ms.store(now_ms, Ordering::Relaxed);
+        }
+        self.render(false);
+    }
+
+    fn clear_line(&self) {
+        if self.enabled && self.line_active.swap(false, Ordering::AcqRel) {
+            let mut err = std::io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+
+    fn finish(&self) {
+        if self.enabled {
+            self.render(true);
+            let mut err = std::io::stderr();
+            let _ = writeln!(err);
+            let _ = err.flush();
+            self.line_active.store(false, Ordering::Release);
+        }
+    }
+
+    fn render(&self, final_frame: bool) {
+        let live = self.live_bytes.load(Ordering::Relaxed);
+        let done = (self.initial_done_bytes + live).min(self.total_size);
+        let frac = (done as f64) / (self.total_size as f64);
+        let pct = frac * 100.0;
+        let bar_w = 20usize;
+        let filled = (frac * bar_w as f64).round() as usize;
+        let bar = if filled >= bar_w {
+            "=".repeat(bar_w)
+        } else if filled > 0 {
+            format!("{}>{}", "=".repeat(filled - 1), " ".repeat(bar_w - filled))
+        } else {
+            " ".repeat(bar_w)
+        };
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let rate_bps = (live as f64) / elapsed;
+        let rate_mibps = rate_bps / 1_048_576.0;
+        let eta = if final_frame {
+            "0s".to_string()
+        } else if rate_bps > 1.0 {
+            format_eta((self.total_size.saturating_sub(done) as f64) / rate_bps)
+        } else {
+            "--".to_string()
+        };
+        let ip_seg = self
+            .get_edge_ip
+            .as_ref()
+            .and_then(|f| f())
+            .map(|ip| format!(" | IP {ip}"))
+            .unwrap_or_default();
+        let dp = self.done_parts.load(Ordering::Relaxed);
+        let mut err = std::io::stderr();
+        let _ = write!(
+            err,
+            "\r\x1b[2K[{bar}] {pct:5.1}% | {:.1}/{:.1} MiB | {rate_mibps:.1} MiB/s | ETA {eta} | {dp}/{} parts{ip_seg}",
+            (done as f64) / 1_048_576.0,
+            (self.total_size as f64) / 1_048_576.0,
+            self.total_parts,
+        );
+        let _ = err.flush();
+        self.line_active.store(true, Ordering::Release);
+    }
+}
+
+fn preallocate_file(path: &Path, total_size: u64) -> Result<()> {
+    check_not_symlink(path, "暂存数据文件")?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    f.set_len(total_size)?;
+    f.sync_data()?;
+    Ok(())
+}
+
+fn copy_pending_to_offset(pending: &Path, data_path: &Path, offset: u64, expected: u64) -> Result<()> {
+    let meta = std::fs::metadata(pending)?;
+    if meta.len() != expected {
+        return Err(DrillError::Download(format!(
+            "分块落盘字节数不符（期望 {expected}）"
+        )));
+    }
+    let mut src = File::open(pending)?;
+    let mut dst = OpenOptions::new().read(true).write(true).open(data_path)?;
+    dst.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+    }
+    dst.flush()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_chunked_download(
     output: &Path,
     total_size: u64,
@@ -582,6 +1154,41 @@ pub async fn run_chunked_download(
     expected_sha256: Option<&str>,
     on_complete_cleanup: Option<CleanupFn>,
 ) -> Result<DownloadReport> {
+    run_chunked_download_with_options(
+        output,
+        total_size,
+        identity,
+        chunk_mib,
+        chunk_mode,
+        concurrency,
+        retries,
+        ChunkedDownloadOptions {
+            storage_mode: "auto".to_string(),
+            fetch_part: Some(fetch_part),
+            fetch_part_direct: None,
+            shared_semaphore: None,
+            progress_prefix: String::new(),
+            get_edge_ip: None,
+            on_retry_rotate: None,
+            recheck_source,
+            expected_sha256: expected_sha256.map(str::to_string),
+            on_complete_cleanup,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_chunked_download_with_options(
+    output: &Path,
+    total_size: u64,
+    identity: serde_json::Value,
+    chunk_mib: usize,
+    chunk_mode: &str,
+    concurrency: usize,
+    retries: usize,
+    opts: ChunkedDownloadOptions,
+) -> Result<DownloadReport> {
     if total_size == 0 {
         return Err(DrillError::Download("目标文件大小必须大于 0".to_string()));
     }
@@ -592,6 +1199,15 @@ pub async fn run_chunked_download(
         return Err(DrillError::Download(
             "分块、并发或重试参数超出安全范围".to_string(),
         ));
+    }
+    if opts.fetch_part.is_none() && opts.fetch_part_direct.is_none() {
+        return Err(DrillError::Download("未提供分块拉取函数".to_string()));
+    }
+    if !matches!(opts.storage_mode.as_str(), "auto" | "direct" | "parts") {
+        return Err(DrillError::Download(format!(
+            "不支持的 storage_mode: {}",
+            opts.storage_mode
+        )));
     }
 
     let op_started = Instant::now();
@@ -651,7 +1267,7 @@ pub async fn run_chunked_download(
 
     let manifest_path = folder.join("state.json");
     check_not_symlink(&manifest_path, "checkpoint state.json")?;
-    let initial_state = if manifest_path.exists() {
+    let (mut initial_state, eff_storage) = if manifest_path.exists() {
         let text = std::fs::read_to_string(&manifest_path)?;
         let st: CheckpointState = serde_json::from_str(&text)
             .map_err(|_| DrillError::Download("checkpoint state.json 解析失败".to_string()))?;
@@ -664,7 +1280,14 @@ pub async fn run_chunked_download(
                 "源元数据或分块参数已变化，拒绝接管旧 checkpoint；请使用新输出路径".to_string(),
             ));
         }
-        st
+        let existing_storage = st.storage.clone().unwrap_or_else(|| "parts".to_string());
+        if opts.storage_mode != "auto" && existing_storage != opts.storage_mode {
+            return Err(DrillError::Download(format!(
+                "旧 checkpoint 存储模式为 {existing_storage}，与请求的 {} 不符；请使用 --storage-mode auto",
+                opts.storage_mode
+            )));
+        }
+        (st, existing_storage)
     } else {
         let entries: HashSet<String> = std::fs::read_dir(&folder)?
             .filter_map(|e| e.ok())
@@ -677,91 +1300,276 @@ pub async fn run_chunked_download(
                 "checkpoint 目录包含未知文件，拒绝接管".to_string(),
             ));
         }
+        let chosen = if opts.storage_mode == "auto" {
+            "direct".to_string()
+        } else {
+            opts.storage_mode.clone()
+        };
         let st = CheckpointState {
             version: 1,
+            storage: if chosen == "direct" {
+                Some("direct".to_string())
+            } else {
+                None
+            },
             identity: identity.clone(),
             size: total_size,
             chunk_bytes,
             completed: HashMap::new(),
+            partial: if chosen == "direct" {
+                Some(HashMap::new())
+            } else {
+                None
+            },
         };
         save_state_atomic(&manifest_path, &st)?;
-        st
+        (st, chosen)
     };
+
+    let data_path = folder.join("data.downloading");
+    if eff_storage == "direct" {
+        if initial_state.partial.is_none() {
+            initial_state.partial = Some(HashMap::new());
+        }
+        check_not_symlink(&data_path, "暂存数据文件")?;
+        if data_path.exists() {
+            let meta = std::fs::metadata(&data_path)?;
+            if !meta.is_file() || meta.len() != total_size {
+                return Err(DrillError::Download(
+                    "data.downloading 大小与源元数据不符，拒绝接管".to_string(),
+                ));
+            }
+        } else {
+            preallocate_file(&data_path, total_size)?;
+        }
+    }
+
+    let initial_done_parts = initial_state.completed.len();
+    let mut initial_done_bytes: u64 = initial_state.completed.values().map(|r| r.bytes).sum();
+    if eff_storage == "direct" {
+        if let Some(pmap) = &initial_state.partial {
+            for (k, v) in pmap {
+                if !initial_state.completed.contains_key(k) {
+                    initial_done_bytes += v.written;
+                }
+            }
+        }
+    }
+
+    let tty_progress = std::io::stderr().is_terminal() && opts.progress_prefix.is_empty();
+    let tracker = ProgressTracker::new(
+        total_size,
+        ranges.len(),
+        initial_done_bytes,
+        initial_done_parts,
+        tty_progress,
+        opts.get_edge_ip.clone(),
+    );
 
     let state = Arc::new(Mutex::new(initial_state));
     let new_completed_bytes = Arc::new(Mutex::new(0u64));
-    let sem = Arc::new(Semaphore::new(concurrency));
+    let sem = opts
+        .shared_semaphore
+        .clone()
+        .unwrap_or_else(|| Arc::new(Semaphore::new(concurrency)));
     let total_parts = ranges.len();
     let transfer_started = Instant::now();
+    let is_direct = eff_storage == "direct";
 
     let mut join_set: JoinSet<Result<()>> = JoinSet::new();
     for (idx, (p_start, p_end)) in ranges.iter().copied().enumerate() {
         let count = p_end - p_start + 1;
         let folder = folder.clone();
+        let data_path = data_path.clone();
         let manifest_path = manifest_path.clone();
         let state = state.clone();
         let new_completed_bytes = new_completed_bytes.clone();
         let sem = sem.clone();
-        let fetch_part = fetch_part.clone();
+        let fetch_part = opts.fetch_part.clone();
+        let fetch_part_direct = opts.fetch_part_direct.clone();
+        let progress_prefix = opts.progress_prefix.clone();
+        let get_edge_ip = opts.get_edge_ip.clone();
+        let on_retry_rotate = opts.on_retry_rotate.clone();
+        let tracker = tracker.clone();
 
         join_set.spawn(async move {
+            let final_path = folder.join(format!("{idx:06}.part"));
+            let pending_path = folder.join(format!("{idx:06}.pending"));
+            if !is_direct {
+                check_not_symlink(&final_path, "分块文件")?;
+                check_not_symlink(&pending_path, "分块临时文件")?;
+            }
+
+            let mut resume_offset: u64 = {
+                let guard = state.lock().await;
+                if is_direct {
+                    if let Some(rec) = guard.completed.get(&idx.to_string()) {
+                        if rec.bytes == count {
+                            return Ok(());
+                        }
+                    }
+                    guard
+                        .partial
+                        .as_ref()
+                        .and_then(|m| m.get(&idx.to_string()))
+                        .map(|r| if r.written < count { r.written } else { 0 })
+                        .unwrap_or(0)
+                } else {
+                    if guard.completed.contains_key(&idx.to_string()) {
+                        if let Ok(meta) = std::fs::metadata(&final_path) {
+                            if meta.is_file() && meta.len() == count {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    0
+                }
+            };
+
             let _permit = sem
                 .acquire_owned()
                 .await
                 .map_err(|_| DrillError::Download("并发调度已取消".to_string()))?;
 
-            let final_path = folder.join(format!("{idx:06}.part"));
-            let pending_path = folder.join(format!("{idx:06}.pending"));
-            check_not_symlink(&final_path, "分块文件")?;
-            check_not_symlink(&pending_path, "分块临时文件")?;
-
-            {
-                let guard = state.lock().await;
-                if guard.completed.contains_key(&idx.to_string()) {
-                    if let Ok(meta) = std::fs::metadata(&final_path) {
-                        if meta.is_file() && meta.len() == count {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-
             for attempt in 0..=retries {
-                let _ = std::fs::remove_file(&pending_path);
-                match fetch_part(idx, p_start, p_end, count, pending_path.clone()).await {
+                let attempt_ip = get_edge_ip.as_ref().and_then(|f| f());
+                let attempt_written = Arc::new(AtomicU64::new(0));
+                let attempt_streamed = Arc::new(AtomicU64::new(0));
+                let tracker_cb = tracker.clone();
+                let streamed_cb = attempt_streamed.clone();
+                let on_bytes: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |n: u64| {
+                    streamed_cb.fetch_add(n, Ordering::Relaxed);
+                    tracker_cb.add_bytes(n);
+                });
+
+                let res = if is_direct {
+                    if let Some(fpd) = &fetch_part_direct {
+                        let req_start = p_start + resume_offset;
+                        let req_count = count - resume_offset;
+                        fpd(
+                            idx,
+                            req_start,
+                            p_end,
+                            req_count,
+                            data_path.clone(),
+                            req_start,
+                            attempt_written.clone(),
+                            on_bytes,
+                        )
+                        .await
+                    } else {
+                        let fp = fetch_part.as_ref().expect("checked");
+                        let _ = std::fs::remove_file(&pending_path);
+                        let r = fp(idx, p_start, p_end, count, pending_path.clone()).await;
+                        if r.is_ok() {
+                            copy_pending_to_offset(&pending_path, &data_path, p_start, count)?;
+                            on_bytes(count);
+                        }
+                        let _ = std::fs::remove_file(&pending_path);
+                        r
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&pending_path);
+                    if let Some(fp) = &fetch_part {
+                        fp(idx, p_start, p_end, count, pending_path.clone()).await
+                    } else {
+                        let fpd = fetch_part_direct.as_ref().expect("checked");
+                        {
+                            let f = File::create(&pending_path)?;
+                            f.set_len(count)?;
+                        }
+                        fpd(
+                            idx,
+                            p_start,
+                            p_end,
+                            count,
+                            pending_path.clone(),
+                            0,
+                            attempt_written.clone(),
+                            on_bytes,
+                        )
+                        .await
+                    }
+                };
+
+                match res {
                     Ok(()) => break,
                     Err(DrillError::Retryable(msg)) => {
+                        let w_bytes = attempt_written.load(Ordering::Acquire);
+                        let s_bytes = attempt_streamed.load(Ordering::Relaxed);
+                        if is_direct && w_bytes > 0 && resume_offset + w_bytes < count {
+                            resume_offset += w_bytes;
+                            let mut guard = state.lock().await;
+                            guard
+                                .partial
+                                .get_or_insert_with(HashMap::new)
+                                .insert(idx.to_string(), PartialRecord { written: resume_offset });
+                            save_state_atomic(&manifest_path, &guard)?;
+                            if s_bytes > w_bytes {
+                                tracker.sub_bytes(s_bytes - w_bytes);
+                            }
+                        } else if s_bytes > 0 {
+                            tracker.sub_bytes(s_bytes);
+                        }
+
+                        let rotated_to = if attempt < retries {
+                            on_retry_rotate.as_ref().and_then(|f| f(attempt_ip))
+                        } else {
+                            None
+                        };
+
                         if attempt == retries {
                             return Err(DrillError::Download(msg));
                         }
-                        println!(
-                            "分块 {}/{} 重试（{}/{}）: {}",
+                        tracker.clear_line();
+                        let rot_note = rotated_to
+                            .map(|ip| format!("，已切换边缘 IP -> {ip}"))
+                            .unwrap_or_default();
+                        let resume_note = if is_direct && resume_offset > 0 {
+                            format!("（保留块内进度 {} KiB）", resume_offset / 1024)
+                        } else {
+                            String::new()
+                        };
+                        eprintln!(
+                            "{progress_prefix}分块 {}/{} 重试（{}/{}）{resume_note}{rot_note}: {}",
                             idx + 1,
                             total_parts,
                             attempt + 1,
                             retries,
                             msg
                         );
-                        let backoff = (1u64 << (attempt + 1)).min(8);
+                        let backoff = if rotated_to.is_some() {
+                            1
+                        } else {
+                            (1u64 << (attempt + 1)).min(8)
+                        };
                         tokio::time::sleep(Duration::from_secs(backoff)).await;
                     }
                     Err(other) => return Err(other),
                 }
             }
 
-            let pending_meta = std::fs::metadata(&pending_path).map_err(|_| {
-                DrillError::Download(format!("分块 {idx} 落盘文件缺失"))
-            })?;
-            if pending_meta.len() != count {
-                return Err(DrillError::Download(format!(
-                    "分块 {idx} 落盘字节数不符（期望 {count}）"
-                )));
-            }
-            let sha_path = pending_path.clone();
-            let part_sha = tokio::task::spawn_blocking(move || sha256_file(&sha_path))
-                .await
-                .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
-            replace_file(&pending_path, &final_path)?;
+            let part_sha = if is_direct {
+                let d_path = data_path.clone();
+                tokio::task::spawn_blocking(move || sha256_file_range(&d_path, p_start, count))
+                    .await
+                    .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??
+            } else {
+                let pending_meta = std::fs::metadata(&pending_path).map_err(|_| {
+                    DrillError::Download(format!("分块 {idx} 落盘文件缺失"))
+                })?;
+                if pending_meta.len() != count {
+                    return Err(DrillError::Download(format!(
+                        "分块 {idx} 落盘字节数不符（期望 {count}）"
+                    )));
+                }
+                let sha_path = pending_path.clone();
+                let sha = tokio::task::spawn_blocking(move || sha256_file(&sha_path))
+                    .await
+                    .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
+                replace_file(&pending_path, &final_path)?;
+                sha
+            };
 
             let (done_parts, done_bytes) = {
                 let mut guard = state.lock().await;
@@ -772,6 +1580,11 @@ pub async fn run_chunked_download(
                         sha256: part_sha,
                     },
                 );
+                if is_direct {
+                    if let Some(pmap) = guard.partial.as_mut() {
+                        pmap.remove(&idx.to_string());
+                    }
+                }
                 save_state_atomic(&manifest_path, &guard)?;
                 let dp = guard.completed.len();
                 let db: u64 = guard.completed.values().map(|r| r.bytes).sum();
@@ -782,14 +1595,17 @@ pub async fn run_chunked_download(
                 *bytes_guard += count;
                 *bytes_guard
             };
-            let pct = (done_bytes as f64 / total_size as f64) * 100.0;
-            let elapsed = transfer_started.elapsed().as_secs_f64().max(0.001);
-            let rate_mibps = (new_now as f64) / 1_048_576.0 / elapsed;
-            println!(
-                "完成分块 {done_parts}/{total_parts} ({pct:.1}%, {done_mib:.1}/{total_mib:.1} MiB, {rate_mibps:.1} MiB/s)",
-                done_mib = (done_bytes as f64) / 1_048_576.0,
-                total_mib = (total_size as f64) / 1_048_576.0,
-            );
+            tracker.set_done_parts(done_parts, done_bytes);
+            if !tty_progress {
+                let pct = (done_bytes as f64 / total_size as f64) * 100.0;
+                let elapsed = transfer_started.elapsed().as_secs_f64().max(0.001);
+                let rate_mibps = (new_now as f64) / 1_048_576.0 / elapsed;
+                eprintln!(
+                    "{progress_prefix}完成分块 {done_parts}/{total_parts} ({pct:.1}%, {done_mib:.1}/{total_mib:.1} MiB, {rate_mibps:.1} MiB/s)",
+                    done_mib = (done_bytes as f64) / 1_048_576.0,
+                    total_mib = (total_size as f64) / 1_048_576.0,
+                );
+            }
             Ok(())
         });
     }
@@ -799,17 +1615,20 @@ pub async fn run_chunked_download(
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 join_set.abort_all();
+                tracker.clear_line();
                 return Err(err);
             }
             Err(join_err) => {
                 join_set.abort_all();
+                tracker.clear_line();
                 return Err(DrillError::Download(format!("下载任务异常终止: {join_err}")));
             }
         }
     }
 
+    tracker.finish();
     let transfer_finished = Instant::now();
-    if let Some(recheck) = recheck_source {
+    if let Some(recheck) = opts.recheck_source {
         if let Some(after) = recheck().await? {
             if after != identity {
                 return Err(DrillError::Download(
@@ -821,85 +1640,158 @@ pub async fn run_chunked_download(
     let recheck_finished = Instant::now();
 
     let state_snapshot = state.lock().await.clone();
-    let assembly_path = parent.join(format!(
-        ".{dest_name}.assembling-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&assembly_path);
-
-    let folder_for_merge = folder.clone();
-    let assembly_for_merge = assembly_path.clone();
+    let expected_sha_owned = opts.expected_sha256.clone();
     let dest_for_merge = dest.clone();
-    let expected_sha_owned = expected_sha256.map(str::to_string);
 
-    let merge_res: Result<(String, Option<String>)> = tokio::task::spawn_blocking(move || {
-        let mut full_hash = Sha256::new();
-        let mut out_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&assembly_for_merge)?;
-        let mut buf = vec![0u8; 1024 * 1024];
+    let (actual_sha, bad_part_idx) = if is_direct {
+        let data_for_verify = data_path.clone();
+        let ranges_verify = ranges.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, Option<String>)> {
+            check_not_symlink(&data_for_verify, "暂存数据文件")?;
+            let meta = std::fs::metadata(&data_for_verify)?;
+            if meta.len() != total_size {
+                return Err(DrillError::Download(
+                    "data.downloading 大小与源总大小不符".to_string(),
+                ));
+            }
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&data_for_verify)?;
+            let mut full_hash = Sha256::new();
+            let mut buf = vec![0u8; 1024 * 1024];
 
-        for i in 0..total_parts {
-            let part_path = folder_for_merge.join(format!("{i:06}.part"));
-            check_not_symlink(&part_path, "分块文件")?;
-            let mut part_hash = Sha256::new();
-            let mut part_file = File::open(&part_path)?;
-            loop {
-                let n = part_file.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            for (i, (p_start, p_end)) in ranges_verify.iter().copied().enumerate() {
+                let count = p_end - p_start + 1;
+                f.seek(SeekFrom::Start(p_start))?;
+                let mut part_hash = Sha256::new();
+                let mut remaining = count;
+                while remaining > 0 {
+                    let to_read = (buf.len() as u64).min(remaining) as usize;
+                    let n = f.read(&mut buf[..to_read])?;
+                    if n == 0 {
+                        return Err(DrillError::Download(format!("分块 {i} 校验读取提前结束")));
+                    }
+                    part_hash.update(&buf[..n]);
+                    full_hash.update(&buf[..n]);
+                    remaining -= n as u64;
                 }
-                part_hash.update(&buf[..n]);
-                full_hash.update(&buf[..n]);
-                out_file.write_all(&buf[..n])?;
+                let expected_part_sha = state_snapshot
+                    .completed
+                    .get(&i.to_string())
+                    .map(|r| r.sha256.as_str())
+                    .unwrap_or("");
+                if hex::encode(part_hash.finalize()) != expected_part_sha {
+                    return Ok((String::new(), Some(i.to_string())));
+                }
             }
-            let expected_part_sha = state_snapshot
-                .completed
-                .get(&i.to_string())
-                .map(|r| r.sha256.as_str())
-                .unwrap_or("");
-            if hex::encode(part_hash.finalize()) != expected_part_sha {
-                return Ok((String::new(), Some(i.to_string())));
-            }
-        }
-        out_file.flush()?;
-        out_file.sync_all()?;
-        drop(out_file);
+            f.flush()?;
+            f.sync_all()?;
+            drop(f);
 
-        let actual_size = std::fs::metadata(&assembly_for_merge)?.len();
-        if actual_size != total_size {
-            return Err(DrillError::Download(
-                "合并文件字节数与源总大小不符".to_string(),
-            ));
-        }
-        let actual_sha = hex::encode(full_hash.finalize());
-        if let Some(exp) = &expected_sha_owned {
-            if actual_sha.to_ascii_lowercase() != exp.to_ascii_lowercase() {
-                return Err(DrillError::Download(format!(
-                    "整文件 SHA-256 校验失败: 期望 {exp}，实际 {actual_sha}"
-                )));
+            let actual_sha = hex::encode(full_hash.finalize());
+            if let Some(exp) = &expected_sha_owned {
+                if actual_sha.to_ascii_lowercase() != exp.to_ascii_lowercase() {
+                    return Err(DrillError::Download(format!(
+                        "整文件 SHA-256 校验失败: 期望 {exp}，实际 {actual_sha}"
+                    )));
+                }
             }
-        }
-        if std::fs::hard_link(&assembly_for_merge, &dest_for_merge).is_err() {
-            if dest_for_merge.exists() {
-                return Err(DrillError::Download(format!(
-                    "目标已存在，拒绝覆盖: {}",
-                    dest_for_merge.display()
-                )));
+            if std::fs::hard_link(&data_for_verify, &dest_for_merge).is_err() {
+                if dest_for_merge.exists() {
+                    return Err(DrillError::Download(format!(
+                        "目标已存在，拒绝覆盖: {}",
+                        dest_for_merge.display()
+                    )));
+                }
+                std::fs::rename(&data_for_verify, &dest_for_merge)?;
             }
-            std::fs::rename(&assembly_for_merge, &dest_for_merge)?;
-        }
-        Ok((actual_sha, None))
-    })
-    .await
-    .map_err(|e| DrillError::Download(format!("合并线程异常: {e}")))?;
+            Ok((actual_sha, None))
+        })
+        .await
+        .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??
+    } else {
+        let assembly_path = parent.join(format!(
+            ".{dest_name}.assembling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&assembly_path);
+        let folder_for_merge = folder.clone();
+        let assembly_for_merge = assembly_path.clone();
 
-    let _ = std::fs::remove_file(&assembly_path);
-    let (actual_sha, bad_part_idx) = merge_res?;
+        let merge_res: Result<(String, Option<String>)> = tokio::task::spawn_blocking(move || {
+            let mut full_hash = Sha256::new();
+            let mut out_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&assembly_for_merge)?;
+            let mut buf = vec![0u8; 1024 * 1024];
+
+            for i in 0..total_parts {
+                let part_path = folder_for_merge.join(format!("{i:06}.part"));
+                check_not_symlink(&part_path, "分块文件")?;
+                let mut part_hash = Sha256::new();
+                let mut part_file = File::open(&part_path)?;
+                loop {
+                    let n = part_file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    part_hash.update(&buf[..n]);
+                    full_hash.update(&buf[..n]);
+                    out_file.write_all(&buf[..n])?;
+                }
+                let expected_part_sha = state_snapshot
+                    .completed
+                    .get(&i.to_string())
+                    .map(|r| r.sha256.as_str())
+                    .unwrap_or("");
+                if hex::encode(part_hash.finalize()) != expected_part_sha {
+                    return Ok((String::new(), Some(i.to_string())));
+                }
+            }
+            out_file.flush()?;
+            out_file.sync_all()?;
+            drop(out_file);
+
+            let actual_size = std::fs::metadata(&assembly_for_merge)?.len();
+            if actual_size != total_size {
+                return Err(DrillError::Download(
+                    "合并文件字节数与源总大小不符".to_string(),
+                ));
+            }
+            let actual_sha = hex::encode(full_hash.finalize());
+            if let Some(exp) = &expected_sha_owned {
+                if actual_sha.to_ascii_lowercase() != exp.to_ascii_lowercase() {
+                    return Err(DrillError::Download(format!(
+                        "整文件 SHA-256 校验失败: 期望 {exp}，实际 {actual_sha}"
+                    )));
+                }
+            }
+            if std::fs::hard_link(&assembly_for_merge, &dest_for_merge).is_err() {
+                if dest_for_merge.exists() {
+                    return Err(DrillError::Download(format!(
+                        "目标已存在，拒绝覆盖: {}",
+                        dest_for_merge.display()
+                    )));
+                }
+                std::fs::rename(&assembly_for_merge, &dest_for_merge)?;
+            }
+            Ok((actual_sha, None))
+        })
+        .await
+        .map_err(|e| DrillError::Download(format!("合并线程异常: {e}")))?;
+
+        let _ = std::fs::remove_file(&assembly_path);
+        merge_res?
+    };
+
     if let Some(bad_idx) = bad_part_idx {
         let mut guard = state.lock().await;
         guard.completed.remove(&bad_idx);
+        if let Some(pmap) = guard.partial.as_mut() {
+            pmap.remove(&bad_idx);
+        }
         save_state_atomic(&manifest_path, &guard)?;
         return Err(DrillError::Download(format!(
             "分块 {bad_idx} 摘要校验失败，已重置该块记录"
@@ -907,8 +1799,11 @@ pub async fn run_chunked_download(
     }
 
     let merge_finished = Instant::now();
-    if let Some(cleanup) = on_complete_cleanup {
+    if let Some(cleanup) = opts.on_complete_cleanup {
         cleanup().await;
+    }
+    if is_direct {
+        let _ = std::fs::remove_file(&data_path);
     }
     for i in 0..total_parts {
         let _ = std::fs::remove_file(folder.join(format!("{i:06}.part")));
@@ -938,11 +1833,12 @@ pub async fn run_chunked_download(
         bytes: total_size,
         size_mb: round6((total_size as f64) / 1_000_000.0),
         sha256: actual_sha,
-        expected_sha256_verified: expected_sha256.is_some(),
+        expected_sha256_verified: opts.expected_sha256.is_some(),
         seconds_this_run: round3(finished.duration_since(op_started).as_secs_f64()),
         concurrency,
         chunk_mib,
         chunk_mode: chunk_mode.to_string(),
+        storage_mode: eff_storage,
         new_completed_bytes: new_bytes,
         resumed_bytes: total_size.saturating_sub(new_bytes),
         download_mbps: mbps,

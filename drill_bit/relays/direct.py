@@ -4,13 +4,14 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from ..client import (
     DownloadError,
     HttpClient,
-    fetch_http_range_part,
+    fetch_http_range_to_offset,
     probe_http_range,
     resolve_chunk_mib,
     run_chunked_download,
@@ -70,6 +71,7 @@ def download_single_stream(
         "concurrency": 1,
         "chunk_mib": None,
         "chunk_mode": "single-stream",
+        "storage_mode": "single-stream",
         "new_completed_bytes": actual_size,
         "resumed_bytes": 0,
         "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
@@ -98,6 +100,9 @@ class DirectRelay(RelayAdapter):
         chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
+        storage_mode: str = "auto",
+        shared_semaphore: threading.Semaphore | None = None,
+        progress_prefix: str = "",
     ) -> dict:
         if target.kind != "http":
             raise DownloadError("direct 模块仅支持 HTTP(S) URL")
@@ -120,19 +125,26 @@ class DirectRelay(RelayAdapter):
             output=output,
             total_size=size,
             identity=identity,
-            fetch_part=lambda _idx, start, end, count, part_path: fetch_http_range_part(
+            fetch_part_direct=lambda _idx, start, end, count, data_path, offset, on_bytes: fetch_http_range_to_offset(
                 self.http,
                 target.source,
                 start=start,
                 end=end,
                 count=count,
                 total_size=size,
-                target=part_path,
+                target=data_path,
+                target_offset=offset,
                 headers=target.headers,
+                on_bytes=on_bytes,
             ),
             chunk_mib=eff_chunk_mib,
             chunk_mode=chunk_mode,
+            storage_mode=storage_mode,
             concurrency=concurrency,
             retries=retries,
+            shared_semaphore=shared_semaphore,
+            progress_prefix=progress_prefix,
+            get_edge_ip=self.http.current_edge_ip,
+            on_retry_rotate=self.http.rotate_edge_ip,
             expected_sha256=target.expected_sha256,
         )

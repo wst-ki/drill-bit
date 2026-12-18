@@ -8,7 +8,8 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::client::{
-    resolve_chunk_mib, run_chunked_download, CleanupFn, DownloadReport, HttpClient, PartFetchFn,
+    resolve_chunk_mib, run_chunked_download_with_options, ChunkedDownloadOptions, CleanupFn,
+    DirectPartFetchFn, DownloadReport, EdgeIpGetter, EdgeIpRotator, HttpClient,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
@@ -134,6 +135,22 @@ impl CfR2Relay {
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
+        self.pull_with_options(target, output, chunk_mib, concurrency, retries, "auto", None, "")
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pull_with_options(
+        &self,
+        target: &SourceTarget,
+        output: &Path,
+        chunk_mib: Option<usize>,
+        concurrency: usize,
+        retries: usize,
+        storage_mode: &str,
+        shared_semaphore: Option<Arc<Semaphore>>,
+        progress_prefix: &str,
+    ) -> Result<DownloadReport> {
         if target.kind != TargetKind::Http {
             return Err(DrillError::Download("cf-r2 仅支持 HTTP(S) URL".to_string()));
         }
@@ -182,103 +199,95 @@ impl CfR2Relay {
         let job_id = plan.job_id.clone();
         let upstream_headers = target.headers.clone();
 
-        let fetch_part: PartFetchFn = Arc::new(move |index, _start, _end, count, pending_path| {
-            let http = http.clone();
-            let base = base.clone();
-            let auth = auth.clone();
-            let job_id = job_id.clone();
-            let upstream_headers = upstream_headers.clone();
-            let r2_slots = r2_slots.clone();
+        let fetch_direct: DirectPartFetchFn = Arc::new(
+            move |index, _req_start, _end, count, data_path, target_offset, _written_out, on_bytes| {
+                let http = http.clone();
+                let base = base.clone();
+                let auth = auth.clone();
+                let job_id = job_id.clone();
+                let upstream_headers = upstream_headers.clone();
+                let r2_slots = r2_slots.clone();
 
-            Box::pin(async move {
-                let _r2_permit = r2_slots
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| DrillError::Download("R2 窗口信号量已关闭".to_string()))?;
+                Box::pin(async move {
+                    let _r2_permit = r2_slots
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| DrillError::Download("R2 窗口信号量已关闭".to_string()))?;
 
-                let part_url = format!("{base}/transfer/{job_id}/part/{index}");
-                let stage_payload = if upstream_headers.is_empty() {
-                    json!({})
-                } else {
-                    json!({ "upstream_headers": upstream_headers })
-                };
+                    let part_url = format!("{base}/transfer/{job_id}/part/{index}");
+                    let stage_payload = if upstream_headers.is_empty() {
+                        json!({})
+                    } else {
+                        json!({ "upstream_headers": upstream_headers })
+                    };
 
-                let post_resp = http
-                    .request(
-                        &part_url,
-                        Method::POST,
-                        Some(&stage_payload),
-                        None,
-                        Some(&auth),
-                        None,
-                        4 * 1024 * 1024,
-                        false,
-                    )
-                    .await?;
-                if post_resp.status != 200 {
-                    if post_resp.status == 429 || post_resp.status >= 500 {
-                        return Err(DrillError::Retryable(format!(
-                            "R2 写入分块 {index} 临时失败：HTTP {}",
+                    let post_resp = http
+                        .request(
+                            &part_url,
+                            Method::POST,
+                            Some(&stage_payload),
+                            None,
+                            Some(&auth),
+                            None,
+                            4 * 1024 * 1024,
+                            false,
+                        )
+                        .await?;
+                    if post_resp.status != 200 {
+                        if post_resp.status == 429 || post_resp.status >= 500 {
+                            return Err(DrillError::Retryable(format!(
+                                "R2 写入分块 {index} 临时失败：HTTP {}",
+                                post_resp.status
+                            )));
+                        }
+                        return Err(DrillError::Download(format!(
+                            "R2 写入分块 {index} 失败：HTTP {}",
                             post_resp.status
                         )));
                     }
-                    return Err(DrillError::Download(format!(
-                        "R2 写入分块 {index} 失败：HTTP {}",
-                        post_resp.status
-                    )));
-                }
 
-                let get_res = http
-                    .request(
-                        &part_url,
-                        Method::GET,
-                        None,
-                        Some(&pending_path),
-                        Some(&auth),
-                        None,
-                        count,
-                        false,
-                    )
-                    .await;
+                    // R2 GET returns full part (HTTP 200), so pass None for written_out to avoid partial offset persistence.
+                    let get_res = http
+                        .request_to_offset(
+                            &part_url,
+                            Method::GET,
+                            &data_path,
+                            target_offset,
+                            Some(&auth),
+                            None,
+                            Some(200),
+                            None,
+                            count,
+                            None,
+                            Some(on_bytes.as_ref()),
+                        )
+                        .await;
 
-                // Always delete staged R2 part immediately after consumption or failure before releasing slot.
-                let _ = http
-                    .request(
-                        &part_url,
-                        Method::DELETE,
-                        None,
-                        None,
-                        Some(&auth),
-                        None,
-                        1024 * 1024,
-                        false,
-                    )
-                    .await;
+                    // Always delete staged R2 part immediately after consumption or failure before releasing slot.
+                    let _ = http
+                        .request(
+                            &part_url,
+                            Method::DELETE,
+                            None,
+                            None,
+                            Some(&auth),
+                            None,
+                            1024 * 1024,
+                            false,
+                        )
+                        .await;
 
-                let get_resp = get_res?;
-                if get_resp.status != 200 {
-                    if get_resp.status == 429 || get_resp.status >= 500 {
+                    let get_resp = get_res?;
+                    if get_resp.bytes_written != count {
                         return Err(DrillError::Retryable(format!(
-                            "R2 读取分块 {index} 临时失败：HTTP {}",
-                            get_resp.status
+                            "R2 分块 {index} 落盘字节数不符（{}/{count}）",
+                            get_resp.bytes_written
                         )));
                     }
-                    return Err(DrillError::Download(format!(
-                        "R2 读取分块 {index} 失败：HTTP {}",
-                        get_resp.status
-                    )));
-                }
-                let actual_len = std::fs::metadata(&pending_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                if actual_len != count {
-                    return Err(DrillError::Retryable(format!(
-                        "R2 分块 {index} 落盘字节数不符"
-                    )));
-                }
-                Ok(())
-            })
-        });
+                    Ok(())
+                })
+            },
+        );
 
         let http_cleanup = self.http.clone();
         let base_cleanup = self.base.clone();
@@ -301,18 +310,32 @@ impl CfR2Relay {
             })
         });
 
-        run_chunked_download(
+        let http_ip = self.http.clone();
+        let get_edge_ip: EdgeIpGetter = Arc::new(move || http_ip.current_edge_ip());
+        let http_rot = self.http.clone();
+        let on_retry_rotate: EdgeIpRotator =
+            Arc::new(move |failed| http_rot.rotate_edge_ip(failed));
+
+        run_chunked_download_with_options(
             output,
             plan.size,
             identity,
-            fetch_part,
             eff_chunk_mib,
             chunk_mode,
             concurrency,
             retries,
-            None,
-            target.expected_sha256.as_deref(),
-            Some(cleanup),
+            ChunkedDownloadOptions {
+                storage_mode: storage_mode.to_string(),
+                fetch_part: None,
+                fetch_part_direct: Some(fetch_direct),
+                shared_semaphore,
+                progress_prefix: progress_prefix.to_string(),
+                get_edge_ip: Some(get_edge_ip),
+                on_retry_rotate: Some(on_retry_rotate),
+                recheck_source: None,
+                expected_sha256: target.expected_sha256.clone(),
+                on_complete_cleanup: Some(cleanup),
+            },
         )
         .await
     }

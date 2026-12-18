@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from urllib.parse import quote
 
 from ..client import (
     DownloadError,
     HttpClient,
-    fetch_http_range_part,
+    fetch_http_range_to_offset,
     probe_http_range,
     resolve_chunk_mib,
     run_chunked_download,
@@ -66,6 +67,9 @@ class CfProxyRelay(RelayAdapter):
         chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
+        storage_mode: str = "auto",
+        shared_semaphore: threading.Semaphore | None = None,
+        progress_prefix: str = "",
     ) -> dict:
         if target.kind != "http":
             raise DownloadError("cf-proxy 仅支持 HTTP(S) URL")
@@ -90,19 +94,26 @@ class CfProxyRelay(RelayAdapter):
             output=output,
             total_size=size,
             identity=identity,
-            fetch_part=lambda _idx, start, end, count, part_path: fetch_http_range_part(
+            fetch_part_direct=lambda _idx, start, end, count, data_path, offset, on_bytes: fetch_http_range_to_offset(
                 self.http,
                 proxy_url,
                 start=start,
                 end=end,
                 count=count,
                 total_size=size,
-                target=part_path,
+                target=data_path,
+                target_offset=offset,
                 headers=headers,
+                on_bytes=on_bytes,
             ),
             chunk_mib=eff_chunk_mib,
             chunk_mode=chunk_mode,
+            storage_mode=storage_mode,
             concurrency=concurrency,
             retries=retries,
+            shared_semaphore=shared_semaphore,
+            progress_prefix=progress_prefix,
+            get_edge_ip=self.http.current_edge_ip,
+            on_retry_rotate=self.http.rotate_edge_ip,
             expected_sha256=target.expected_sha256,
         )

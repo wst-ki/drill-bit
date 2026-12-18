@@ -5,8 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
+use drill_bit::cli::{run as cli_run, Cli};
 use drill_bit::client::{
-    choose_adaptive_chunk_mib, resolve_chunk_mib, run_chunked_download, HttpClient, PartFetchFn,
+    choose_adaptive_chunk_mib, resolve_chunk_mib, run_chunked_download,
+    run_chunked_download_with_options, ChunkedDownloadOptions, DirectPartFetchFn, HttpClient,
+    PartFetchFn,
 };
 use drill_bit::config::ChunkSizeSetting;
 use drill_bit::doctor::{run_doctor, DoctorOptions};
@@ -859,5 +863,407 @@ fn test_rclone_target_parsing_and_relay_path() {
             headers: HashMap::new(),
         })
         .is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_legacy_parts_checkpoint_and_direct_resume() {
+    let payload = [vec![b'L'; 1024 * 1024], vec![b'M'; 512 * 1024]].concat();
+    let expected_sha = sha256_hex(&payload);
+    let part0 = payload[..1024 * 1024].to_vec();
+    let part0_sha = sha256_hex(&part0);
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let out = tmp.join("legacy.tif");
+    let folder = tmp.join(".legacy.tif.drill-parts");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("000000.part"), &part0).unwrap();
+    let identity = json!({"relay": "direct", "url": "https://example.org/legacy.tif", "size": payload.len()});
+    let state_json = json!({
+        "version": 1,
+        "identity": identity,
+        "size": payload.len(),
+        "chunk_bytes": 1024 * 1024,
+        "completed": {
+            "0": { "bytes": part0.len(), "sha256": part0_sha }
+        }
+    });
+    std::fs::write(
+        folder.join("state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+
+    let p_arc = Arc::new(payload);
+    let calls: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let p_c = p_arc.clone();
+    let c_c = calls.clone();
+    let fetch: PartFetchFn = Arc::new(move |idx, start, end, _count, target| {
+        let p = p_c.clone();
+        let c = c_c.clone();
+        Box::pin(async move {
+            c.lock().unwrap().push(idx);
+            std::fs::write(&target, &p[start as usize..=end as usize])?;
+            Ok(())
+        })
+    });
+
+    let rep = run_chunked_download(
+        &out,
+        p_arc.len() as u64,
+        identity,
+        fetch,
+        1,
+        "fixed",
+        1,
+        0,
+        None,
+        Some(&expected_sha),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.storage_mode, "parts");
+    assert_eq!(rep.resumed_bytes, part0.len() as u64);
+    assert_eq!(*calls.lock().unwrap(), vec![1]);
+    assert_eq!(std::fs::read(&out).unwrap(), *p_arc);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_intra_chunk_range_resume() {
+    let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+    let expected_sha = sha256_hex(&payload);
+    let cut = 400 * 1024usize;
+    let p_arc = Arc::new(payload);
+    let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let dropped_once = Arc::new(Mutex::new(false));
+
+    let p_c = p_arc.clone();
+    let r_c = seen_ranges.clone();
+    let d_c = dropped_once.clone();
+    let base = spawn_http_server(move |_method, _path, headers, _body, stream| {
+        let rng = headers.get("range").cloned().unwrap_or_default();
+        r_c.lock().unwrap().push(rng.clone());
+        let spec = rng.strip_prefix("bytes=").unwrap_or("0-0");
+        let (s, e) = spec.split_once('-').unwrap();
+        let start: usize = s.parse().unwrap();
+        let end: usize = e.parse::<usize>().unwrap().min(p_c.len() - 1);
+        if start == 0 && end == 0 {
+            write_http_resp(
+                stream,
+                206,
+                "Partial Content",
+                &[("Content-Range", format!("bytes 0-0/{}", p_c.len()))],
+                &p_c[..1],
+            );
+            return;
+        }
+        let chunk = &p_c[start..=end];
+        let mut should_drop = false;
+        {
+            let mut g = d_c.lock().unwrap();
+            if !*g && start == 0 {
+                *g = true;
+                should_drop = true;
+            }
+        }
+        if should_drop {
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                p_c.len(),
+                chunk.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&chunk[..cut]);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        write_http_resp(
+            stream,
+            206,
+            "Partial Content",
+            &[("Content-Range", format!("bytes {start}-{end}/{}", p_c.len()))],
+            chunk,
+        );
+    });
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-intra-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = tmp.join("intra.tif");
+
+    let client = HttpClient::new(None, 10, 1024, 5, None, true, true).unwrap();
+    let relay = DirectRelay { http: client };
+    let rep = relay
+        .pull(
+            &SourceTarget {
+                kind: TargetKind::Http,
+                source: format!("{base}/intra.tif"),
+                output_name: None,
+                expected_size: Some(p_arc.len() as u64),
+                expected_sha256: Some(expected_sha.clone()),
+                headers: HashMap::new(),
+            },
+            &out,
+            Some(1),
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(rep.sha256, expected_sha);
+    assert_eq!(rep.storage_mode, "direct");
+    assert_eq!(std::fs::read(&out).unwrap(), *p_arc);
+    let expected_resumed_range = format!("bytes={cut}-{}", p_arc.len() - 1);
+    assert!(
+        seen_ranges.lock().unwrap().iter().any(|r| r == &expected_resumed_range),
+        "expected resumed range {expected_resumed_range}, got {:?}",
+        *seen_ranges.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_edge_failover_rotation_on_retry() {
+    let pool = vec![
+        "104.18.32.7".to_string(),
+        "172.67.68.1".to_string(),
+        "141.101.115.1".to_string(),
+    ];
+    let client = HttpClient::new_with_edge_pool(&pool, 10, 1024, 5, None, true, true).unwrap();
+    let ip1: std::net::IpAddr = "104.18.32.7".parse().unwrap();
+    let ip2: std::net::IpAddr = "172.67.68.1".parse().unwrap();
+    assert_eq!(client.current_edge_ip(), Some(ip1));
+    assert_eq!(client.rotate_edge_ip(Some(ip1)), Some(ip2));
+    // Stale second report for ip1 must not double-skip.
+    assert_eq!(client.rotate_edge_ip(Some(ip1)), None);
+    assert_eq!(client.current_edge_ip(), Some(ip2));
+
+    let client2 = HttpClient::new_with_edge_pool(&pool[..2], 10, 1024, 5, None, true, true).unwrap();
+    let payload = vec![b'F'; 65536];
+    let expected_sha = sha256_hex(&payload);
+    let seen_ips: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let c_fetch = client2.clone();
+    let p_arc = Arc::new(payload);
+    let seen_c = seen_ips.clone();
+    let fetch_direct: DirectPartFetchFn = Arc::new(
+        move |_idx, start, end, count, data_path, offset, _written, on_bytes| {
+            let c = c_fetch.clone();
+            let p = p_arc.clone();
+            let s = seen_c.clone();
+            Box::pin(async move {
+                let ip = c.current_edge_ip().unwrap();
+                s.lock().unwrap().push(ip.to_string());
+                if ip == ip1 {
+                    return Err(DrillError::Retryable("stall on ip1".to_string()));
+                }
+                use std::io::{Seek, SeekFrom};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&data_path)?;
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(&p[start as usize..=end as usize])?;
+                f.flush()?;
+                on_bytes(count);
+                Ok(())
+            })
+        },
+    );
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-failover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = tmp.join("failover.bin");
+    let c_get = client2.clone();
+    let c_rot = client2.clone();
+    let rep = run_chunked_download_with_options(
+        &out,
+        65536,
+        json!({"url": "https://example.org/failover.bin", "size": 65536}),
+        1,
+        "fixed",
+        1,
+        2,
+        ChunkedDownloadOptions {
+            storage_mode: "direct".to_string(),
+            fetch_part: None,
+            fetch_part_direct: Some(fetch_direct),
+            shared_semaphore: None,
+            progress_prefix: String::new(),
+            get_edge_ip: Some(Arc::new(move || c_get.current_edge_ip())),
+            on_retry_rotate: Some(Arc::new(move |failed| c_rot.rotate_edge_ip(failed))),
+            recheck_source: None,
+            expected_sha256: Some(expected_sha.clone()),
+            on_complete_cleanup: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.sha256, expected_sha);
+    assert_eq!(
+        *seen_ips.lock().unwrap(),
+        vec!["104.18.32.7".to_string(), "172.67.68.1".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_batch_skip_existing_failed_manifest_and_setup() {
+    let f1 = [b"ALPHA_".as_slice(); 10_000].concat();
+    let f2 = [b"BETA__".as_slice(); 12_000].concat();
+    let sha1 = sha256_hex(&f1);
+    let sha2 = sha256_hex(&f2);
+    let f1_arc = Arc::new(f1);
+    let f2_arc = Arc::new(f2);
+
+    let f1_c = f1_arc.clone();
+    let f2_c = f2_arc.clone();
+    let base = spawn_http_server(move |_m, path, headers, _b, stream| {
+        if path == "/health" {
+            write_http_resp(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                b"{\"ok\":true,\"r2_enabled\":false,\"probe_endpoint\":\"/probe\"}",
+            );
+            return;
+        }
+        let target_data = match path {
+            "/a.tif" => Some(f1_c.as_slice()),
+            "/b.tif" => Some(f2_c.as_slice()),
+            _ => None,
+        };
+        let Some(data) = target_data else {
+            write_http_resp(stream, 404, "Not Found", &[], b"{}");
+            return;
+        };
+        if let Some(rng) = headers.get("range") {
+            let spec = rng.strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse::<usize>().unwrap().min(data.len() - 1);
+            write_http_resp(
+                stream,
+                206,
+                "Partial Content",
+                &[("Content-Range", format!("bytes {start}-{end}/{}", data.len()))],
+                &data[start..=end],
+            );
+        } else {
+            write_http_resp(stream, 200, "OK", &[], data);
+        }
+    });
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out_dir = tmp.join("downloads");
+    let manifest_path = tmp.join("batch.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&json!({
+            "items": [
+                { "url": format!("{base}/a.tif"), "output_name": "a.tif", "size": f1_arc.len(), "sha256": sha1 },
+                { "url": format!("{base}/b.tif"), "output_name": "b.tif", "size": f2_arc.len(), "sha256": sha2 },
+                { "url": format!("{base}/missing.tif"), "output_name": "missing.tif" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Test setup --non-interactive writes config.json + transit.token without embedding secret
+    let cfg_path = tmp.join("cfg").join("config.json");
+    let raw_tok = tmp.join("raw.tok");
+    std::fs::write(&raw_tok, "rust-setup-secret\n").unwrap();
+    let cli_setup = Cli::try_parse_from([
+        "drill",
+        "setup",
+        "--non-interactive",
+        "--output",
+        cfg_path.to_str().unwrap(),
+        "--relay",
+        "cf-proxy",
+        "--worker-url",
+        &base,
+        "--cf-token-file",
+        raw_tok.to_str().unwrap(),
+        "--no-edge-race",
+        "--skip-check",
+        "--allow-http",
+    ])
+    .unwrap();
+    assert_eq!(cli_run(cli_setup).await.unwrap(), 0);
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cfg_text.contains("rust-setup-secret"));
+    assert!(tmp.join("cfg").join("transit.token").is_file());
+
+    // Batch run with --file-concurrency 2 --skip-existing --continue-on-error
+    let cli_batch = Cli::try_parse_from([
+        "drill",
+        "pull",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--relay",
+        "direct",
+        "--allow-http",
+        "--list",
+        manifest_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--file-concurrency",
+        "2",
+        "--concurrency",
+        "4",
+        "--skip-existing",
+        "--continue-on-error",
+    ])
+    .unwrap();
+    assert_eq!(cli_run(cli_batch).await.unwrap(), 1);
+    assert_eq!(std::fs::read(out_dir.join("a.tif")).unwrap(), *f1_arc);
+    assert_eq!(std::fs::read(out_dir.join("b.tif")).unwrap(), *f2_arc);
+    let fm_path = out_dir.join("failed_manifest.json");
+    assert!(fm_path.is_file());
+    let fm_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fm_path).unwrap()).unwrap();
+    assert_eq!(fm_json["items"][0]["output_name"], "missing.tif");
+
+    // Re-run only a.tif with --skip-existing -> exit 0
+    let ok_manifest = tmp.join("only_a.json");
+    std::fs::write(
+        &ok_manifest,
+        serde_json::to_string_pretty(&json!({
+            "items": [
+                { "url": format!("{base}/a.tif"), "output_name": "a.tif", "size": f1_arc.len(), "sha256": sha1 }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cli_skip = Cli::try_parse_from([
+        "drill",
+        "pull",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--relay",
+        "direct",
+        "--allow-http",
+        "--list",
+        ok_manifest.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--skip-existing",
+    ])
+    .unwrap();
+    assert_eq!(cli_run(cli_skip).await.unwrap(), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 }

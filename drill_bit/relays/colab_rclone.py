@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -55,11 +56,14 @@ def generate_colab_stage_bundle(
     cmd_hint = (
         f"python3 drill_stage.py --urls-file urls.txt --remote {rclone_remote}"
         + (f" --openlist-prefix {openlist_prefix}" if openlist_prefix else "")
-        + " --manifest-out staged_manifest.json"
+        + " --workers 2 --skip-existing --sync-remote-manifest --continue-on-error --manifest-out staged_manifest.json"
     )
+    colab_url = "https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"
     instructions = dest / "RUN_IN_COLAB.md"
     instructions.write_text(
         "# Colab Stage 操作步骤\n\n"
+        f"> **推荐一键方式**：打开 [{colab_url}]({colab_url})，按表单上传 `urls.txt`（或 `stage_plan.json`）并运行即可。\n\n"
+        "## 手动方式\n\n"
         "1. 将 `urls.txt` 与 `drill_stage.py` 上传至 Colab（确保已在 Colab 配置好 `rclone`）。\n"
         "2. 在 Colab Notebook cell 中运行：\n\n"
         "```bash\n"
@@ -69,11 +73,12 @@ def generate_colab_stage_bundle(
         "3. 将生成的 `staged_manifest.json` 拉回本机后，执行：\n\n"
         "```bash\n"
         + (
-            "python3 scripts/drill.py pull --relay openlist --base-url https://your-openlist.example.com "
-            "--password-file ~/.config/drill-bit/openlist.pass --list staged_manifest.json --out-dir ./downloads\n"
+            "drill pull --relay openlist --base-url https://your-openlist.example.com "
+            "--password-file ~/.config/drill-bit/openlist.pass --edge-race "
+            "--list staged_manifest.json --out-dir ./downloads --skip-existing --file-concurrency 2\n"
             if openlist_prefix
-            else f"python3 scripts/drill.py pull --relay colab-rclone --rclone-remote {rclone_remote} "
-            "--list staged_manifest.json --out-dir ./downloads\n"
+            else f"drill pull --relay colab-rclone --rclone-remote {rclone_remote} "
+            "--list staged_manifest.json --out-dir ./downloads --skip-existing --file-concurrency 2 --concurrency 4\n"
         )
         + "```\n",
         encoding="utf-8",
@@ -147,6 +152,9 @@ class ColabRcloneRelay(RelayAdapter):
         chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
+        storage_mode: str = "auto",
+        shared_semaphore: threading.Semaphore | None = None,
+        progress_prefix: str = "",
     ) -> dict:
         if not shutil.which("rclone"):
             raise DownloadError("本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone")

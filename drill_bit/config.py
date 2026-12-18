@@ -21,6 +21,11 @@ DEFAULT_LOW_SPEED_LIMIT = 1024
 DEFAULT_LOW_SPEED_TIME = 30
 
 
+def default_config_path() -> Path:
+    """Return the default user config location (~/.config/drill-bit/config.json)."""
+    return Path("~/.config/drill-bit/config.json").expanduser()
+
+
 def parse_chunk_mib(value: Any) -> int | None:
     """Parse chunk_mib setting ('auto' or None -> None; integer 1..2048 -> int)."""
     if value is None:
@@ -59,6 +64,21 @@ def load_json_config(path: Path | None) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError("配置文件根节点必须是 JSON 对象")
     return data
+
+
+def load_effective_config(explicit_path: Path | None) -> dict[str, Any]:
+    """Load config with precedence: explicit --config > DRILL_CONFIG > default ~/.config/drill-bit/config.json."""
+    if explicit_path is not None:
+        return load_json_config(explicit_path)
+    if os.environ.get("DRILL_NO_DEFAULT_CONFIG") == "1":
+        return {}
+    env_cfg = os.environ.get("DRILL_CONFIG", "").strip()
+    if env_cfg:
+        return load_json_config(Path(env_cfg))
+    default_path = default_config_path()
+    if default_path.is_file():
+        return load_json_config(default_path)
+    return {}
 
 
 def read_secret(

@@ -3,11 +3,13 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from drill_bit.cli import main as cli_main
 
@@ -69,7 +71,7 @@ class DoctorTests(unittest.TestCase):
 
                 # 1) Valid token -> exit 0, auth_ok=True, recommendation=cf-proxy, secret not leaked
                 out_ok = io.StringIO()
-                with redirect_stdout(out_ok):
+                with patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}), redirect_stdout(out_ok):
                     rc_ok = cli_main(
                         [
                             "doctor",
@@ -103,7 +105,7 @@ class DoctorTests(unittest.TestCase):
 
                 # 2) Wrong token -> exit 1, auth_ok=False
                 out_bad = io.StringIO()
-                with redirect_stdout(out_bad):
+                with patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}), redirect_stdout(out_bad):
                     rc_bad = cli_main(
                         [
                             "doctor",
@@ -134,7 +136,7 @@ class DoctorTests(unittest.TestCase):
 
     def test_doctor_no_routes_returns_1(self):
         out = io.StringIO()
-        with redirect_stdout(out):
+        with patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}), redirect_stdout(out):
             rc = cli_main(["doctor", "--skip-direct", "--engine", "stdlib", "--json"])
         self.assertEqual(rc, 1)
         rep = json.loads(out.getvalue())

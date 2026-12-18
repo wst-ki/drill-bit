@@ -1,15 +1,18 @@
-"""Unified CLI entrypoint for drill-bit (`probe`, `stage`, `pull`, `inspect`, `list`, `verify`, `init-config`, `edge-check`, `doctor`)."""
+"""Unified CLI entrypoint for drill-bit (`setup`, `probe`, `stage`, `pull`, `inspect`, `list`, `verify`, `init-config`, `edge-check`, `doctor`)."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .client import DownloadError, HttpClient, sha256_file
+from .client import DownloadError, HttpClient, _safe_print, save_json_atomic, sha256_file
 from .config import (
     DEFAULT_CONCURRENCY,
     DEFAULT_LOW_SPEED_LIMIT,
@@ -18,12 +21,13 @@ from .config import (
     DEFAULT_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
     ConfigError,
-    load_json_config,
+    default_config_path,
+    load_effective_config,
     parse_chunk_mib,
     read_secret,
 )
 from .doctor import DEFAULT_DOCTOR_TARGET, format_doctor_report, run_doctor
-from .edge import load_edge_candidates, probe_edge_candidates, select_best_edge_ip
+from .edge import load_edge_candidates, select_best_edge_ip, probe_edge_candidates
 from .relays import (
     CfProxyRelay,
     CfR2Relay,
@@ -33,16 +37,19 @@ from .relays import (
     RelayAdapter,
     generate_colab_stage_bundle,
 )
+from .setup_wizard import run_setup
 from .source import SourceError, SourceTarget, build_upstream_headers, load_targets
 
 RELAY_CHOICES = ("cf-r2", "cf-proxy", "openlist", "colab-rclone", "direct")
+STORAGE_CHOICES = ("auto", "direct", "parts")
 
 
 def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, default=None, help="可选 JSON 配置文件路径")
     parser.add_argument("--relay", choices=RELAY_CHOICES, default=None, help="指定中转模块")
     parser.add_argument("--resolve-ip", default=None, help="临时固定 CF/服务端入口 IP（保持 TLS/SNI 校验）")
-    parser.add_argument("--edge-race", action="store_true", help="自动测速候选 CF 边缘 IP 并选用最快入口")
+    parser.add_argument("--edge-race", action="store_true", help="自动测速候选 CF 边缘 IP 并选用最快入口（保留 Top-K 故障切换池）")
+    parser.add_argument("--no-edge-race", action="store_true", help="显式禁用配置文件中默认的 edge_race")
     parser.add_argument("--edge-candidates-file", type=Path, default=None, help="自定义候选边缘 IP 文件")
     parser.add_argument("--edge-speed-bytes", type=int, default=1024 * 1024, help="edge-race 微测速下载字节数（默认 1048576，0 仅测 RTT）")
     parser.add_argument("--edge-speed-top", type=int, default=3, help="edge-race 对 RTT 前 K 个节点做微测速（默认 3）")
@@ -74,13 +81,21 @@ def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_source_args(parser: argparse.ArgumentParser) -> None:
-    src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--target", default=None, help="单个目标（HTTPS URL、OpenList 路径或 rclone 路径如 onedrive:dir/a.tif）")
-    src.add_argument("--list", dest="list_file", type=Path, default=None, help="批量 URL 文本或 JSON 清单文件")
+    parser.add_argument("target_pos", nargs="?", default=None, help="单个目标简写（等同 --target）")
+    parser.add_argument("--target", default=None, help="单个目标（HTTPS URL、OpenList 路径或 rclone 路径如 onedrive:dir/a.tif）")
+    parser.add_argument("--list", dest="list_file", type=Path, default=None, help="批量 URL 文本或 JSON 清单文件")
     parser.add_argument("--upstream-bearer-file", type=Path, default=None, help="上游源站 Bearer Token 文件")
     parser.add_argument("--upstream-bearer-env", default=None, help="读取上游 Bearer Token 的环境变量名")
     parser.add_argument("--upstream-cookie-file", type=Path, default=None, help="上游源站 Cookie 文件")
     parser.add_argument("--upstream-header", action="append", default=[], help="额外上游请求头（可多次指定）")
+
+
+def _resolve_target_arg(args: argparse.Namespace) -> str | None:
+    if args.target_pos and (args.target or args.list_file):
+        raise SourceError("位置参数 <target> 不能与 --target 或 --list 同时使用")
+    if args.target and args.list_file:
+        raise SourceError("请二选一提供 --target 或 --list")
+    return args.target or args.target_pos
 
 
 def _resolve_cf_token(
@@ -93,13 +108,39 @@ def _resolve_cf_token(
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
     rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
     token_env = rcfg.get("token_env") or getattr(args, "cf_token_env", "DRILL_CF_TOKEN")
-    return read_secret(
-        file_path=getattr(args, "cf_token_file", None),
-        use_stdin=getattr(args, "cf_token_stdin", False),
+    cli_file = getattr(args, "cf_token_file", None)
+    use_stdin = getattr(args, "cf_token_stdin", False)
+
+    # Precedence: CLI (--cf-token-file / --cf-token-stdin) > ENV > config.json token_file
+    if cli_file is not None or use_stdin:
+        return read_secret(
+            file_path=cli_file,
+            use_stdin=use_stdin,
+            env_name=token_env,
+            required=required,
+            label="CF Worker TRANSIT_TOKEN",
+        )
+    env_tok = read_secret(
+        file_path=None,
+        use_stdin=False,
         env_name=token_env,
-        required=required,
+        required=False,
         label="CF Worker TRANSIT_TOKEN",
     )
+    if env_tok is not None:
+        return env_tok
+    cfg_tok_file = rcfg.get("token_file")
+    if cfg_tok_file:
+        return read_secret(
+            file_path=Path(str(cfg_tok_file)),
+            use_stdin=False,
+            env_name=None,
+            required=required,
+            label="CF Worker TRANSIT_TOKEN",
+        )
+    if required:
+        raise ConfigError(f"缺少CF Worker TRANSIT_TOKEN：请通过文件、stdin 或环境变量 {token_env} 提供")
+    return None
 
 
 def _build_relay(
@@ -196,7 +237,14 @@ def _make_http_client(
     relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
     rcfg = relays_cfg.get(relay_name, {}) if isinstance(relays_cfg.get(relay_name), dict) else {}
     resolve_ip = args.resolve_ip or rcfg.get("resolve_ip")
-    if not resolve_ip and getattr(args, "edge_race", False):
+    edge_ips: list[str] = []
+
+    want_edge_race = (
+        not resolve_ip
+        and not getattr(args, "no_edge_race", False)
+        and (getattr(args, "edge_race", False) or bool(cfg.get("edge_race", False)))
+    )
+    if want_edge_race:
         if relay_name in ("cf-proxy", "cf-r2"):
             race_url = args.worker_url or os.environ.get("DRILL_CF_WORKER_URL") or rcfg.get("worker_url")
             probe_path = "/health"
@@ -229,17 +277,19 @@ def _make_http_client(
                 speed_top_k=speed_top if use_speed else 0,
                 speed_timeout=6,
             )
+            pool_limit = max(1, int(speed_top or 3))
+            edge_ips = [r.ip for r in ranked if r.ok][:pool_limit]
             resolve_ip = best_ip
             winner = next((r for r in ranked if r.ip == best_ip), None)
+            backup_note = f"，备用 {edge_ips[1:]}" if len(edge_ips) > 1 else ""
             if winner and winner.throughput_mibps is not None:
-                print(
-                    f"edge-race 选中入口 IP: {resolve_ip} (微测速 {winner.throughput_mibps:.2f} MiB/s, RTT {winner.latency_ms} ms)",
-                    flush=True,
+                _safe_print(
+                    f"edge-race 选中入口 IP: {resolve_ip} (微测速 {winner.throughput_mibps:.2f} MiB/s, RTT {winner.latency_ms} ms){backup_note}"
                 )
             elif winner and winner.latency_ms is not None:
-                print(f"edge-race 选中入口 IP: {resolve_ip} (RTT {winner.latency_ms} ms)", flush=True)
+                _safe_print(f"edge-race 选中入口 IP: {resolve_ip} (RTT {winner.latency_ms} ms){backup_note}")
             else:
-                print(f"edge-race 选中入口 IP: {resolve_ip}", flush=True)
+                _safe_print(f"edge-race 选中入口 IP: {resolve_ip}{backup_note}")
 
     low_speed_limit = (
         args.low_speed_limit
@@ -253,6 +303,7 @@ def _make_http_client(
     )
     return HttpClient(
         resolve_ip=resolve_ip,
+        edge_ips=edge_ips or None,
         timeout=args.timeout,
         low_speed_limit=low_speed_limit,
         low_speed_time=low_speed_time,
@@ -262,8 +313,63 @@ def _make_http_client(
     )
 
 
+def _check_skip_existing(dest: Path, target: SourceTarget) -> dict[str, Any] | None:
+    """Return skip report if dest already exists and passes validation; None if download should proceed."""
+    if not dest.exists() and not dest.is_symlink():
+        return None
+    if dest.is_symlink():
+        raise DownloadError(f"目标路径为软链接，拒绝跳过或覆盖: {dest}")
+    if not dest.is_file():
+        raise DownloadError(f"目标路径非普通文件: {dest}")
+    actual_size = dest.stat().st_size
+    if target.expected_size is not None:
+        if actual_size != target.expected_size:
+            raise DownloadError(
+                f"已存在文件大小不符，拒绝跳过: {dest}（期望 {target.expected_size}，实际 {actual_size}）"
+            )
+        verified = "size"
+    else:
+        if actual_size == 0:
+            raise DownloadError(f"已存在文件为空（0 字节），拒绝跳过: {dest}")
+        verified = "exists"
+
+    actual_sha: str | None = None
+    if target.expected_sha256:
+        actual_sha = sha256_file(dest)
+        if actual_sha.lower() != target.expected_sha256.lower():
+            raise DownloadError(
+                f"已存在文件 SHA-256 校验失败，拒绝跳过: {dest}（期望 {target.expected_sha256}，实际 {actual_sha}）"
+            )
+        verified = "sha256"
+
+    return {
+        "output": str(dest),
+        "target": target.source,
+        "bytes": actual_size,
+        "sha256": actual_sha,
+        "skipped": True,
+        "verified": verified,
+    }
+
+
+def _failure_to_manifest_item(target: SourceTarget, error: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {}
+    if target.kind == "http":
+        entry["url"] = target.source
+    else:
+        entry["staged_path"] = target.source
+    if target.output_name:
+        entry["output_name"] = target.output_name
+    if target.expected_size is not None:
+        entry["size"] = target.expected_size
+    if target.expected_sha256:
+        entry["sha256"] = target.expected_sha256
+    entry["error"] = error
+    return entry
+
+
 def _cmd_probe(args: argparse.Namespace) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
     cf_token = (
         _resolve_cf_token(args, cfg, relay_name, required=True)
@@ -279,7 +385,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         extra_headers=args.upstream_header,
     )
     targets = load_targets(
-        target=args.target,
+        target=_resolve_target_arg(args),
         list_file=args.list_file,
         allow_http=args.allow_http,
         headers=headers,
@@ -301,7 +407,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
 
 
 def _cmd_stage(args: argparse.Namespace) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
     rcfg = relays_cfg.get("colab-rclone", {}) if isinstance(relays_cfg.get("colab-rclone"), dict) else {}
     remote = args.rclone_remote or rcfg.get("rclone_remote")
@@ -324,8 +430,11 @@ def _cmd_stage(args: argparse.Namespace) -> int:
 
 
 def _cmd_pull(args: argparse.Namespace) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
+    file_concurrency = int(args.file_concurrency)
+    if not 1 <= file_concurrency <= 8:
+        raise ConfigError("--file-concurrency 必须在 1..8 之间")
     cf_token = (
         _resolve_cf_token(args, cfg, relay_name, required=True)
         if relay_name in ("cf-proxy", "cf-r2")
@@ -337,7 +446,10 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     concurrency = (
         args.concurrency if args.concurrency is not None else int(cfg.get("concurrency", DEFAULT_CONCURRENCY))
     )
+    if not 1 <= concurrency <= 16:
+        raise ConfigError("concurrency 必须在 1..16 之间")
     retries = args.retries if args.retries is not None else int(cfg.get("retries", DEFAULT_RETRIES))
+    storage_mode = args.storage_mode
 
     headers = build_upstream_headers(
         bearer_file=args.upstream_bearer_file,
@@ -346,56 +458,141 @@ def _cmd_pull(args: argparse.Namespace) -> int:
         extra_headers=args.upstream_header,
     )
     targets = load_targets(
-        target=args.target,
+        target=_resolve_target_arg(args),
         list_file=args.list_file,
         allow_http=args.allow_http,
         headers=headers,
     )
 
-    if len(targets) == 1 and args.output is not None:
+    if len(targets) == 1 and args.out_dir is None:
+        single_out = (
+            args.output.expanduser().resolve()
+            if args.output is not None
+            else (Path.cwd() / (targets[0].output_name or "download.bin")).resolve()
+        )
+        if args.skip_existing:
+            skip_rep = _check_skip_existing(single_out, targets[0])
+            if skip_rep is not None:
+                print(json.dumps(skip_rep, ensure_ascii=False, indent=2))
+                return 0
         report = relay.pull(
             targets[0],
-            args.output,
+            single_out,
             chunk_mib=chunk_mib,
             concurrency=concurrency,
             retries=retries,
+            storage_mode=storage_mode,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
     if args.out_dir is None:
-        if len(targets) == 1:
-            raise ConfigError("单文件下载请提供 --output 或 --out-dir")
         raise ConfigError("批量清单下载请提供 --out-dir")
 
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    reports = []
-    failures = []
+
+    planned: list[tuple[int, SourceTarget, Path]] = []
+    seen_dests: set[Path] = set()
     for idx, item in enumerate(targets, 1):
         name = item.output_name or f"item_{idx:04d}.bin"
         dest = out_dir / name
+        if dest in seen_dests:
+            raise SourceError(f"批量清单存在重复输出文件名: {name}")
+        seen_dests.add(dest)
+        planned.append((idx, item, dest))
+
+    global_sem = threading.Semaphore(concurrency) if file_concurrency > 1 else None
+    per_file_streams = max(1, concurrency // file_concurrency) if (file_concurrency > 1 and relay_name == "colab-rclone") else concurrency
+    multi_prefix = file_concurrency > 1
+
+    def _run_one(idx: int, item: SourceTarget, dest: Path) -> tuple[int, str, dict[str, Any]]:
         try:
-            report = relay.pull(
+            if args.skip_existing:
+                skip_rep = _check_skip_existing(dest, item)
+                if skip_rep is not None:
+                    return idx, "skipped", skip_rep
+            prefix = f"[{dest.name}] " if multi_prefix else ""
+            rep = relay.pull(
                 item,
                 dest,
                 chunk_mib=chunk_mib,
-                concurrency=concurrency,
+                concurrency=per_file_streams,
                 retries=retries,
+                storage_mode=storage_mode,
+                shared_semaphore=global_sem,
+                progress_prefix=prefix,
             )
-            reports.append(report)
+            return idx, "completed", rep
         except (DownloadError, SourceError, ConfigError) as exc:
             if not args.continue_on_error:
                 raise
-            failures.append({"target": item.source, "output": str(dest), "error": str(exc)})
+            return idx, "failed", {
+                "target": item.source,
+                "output": str(dest),
+                "error": str(exc),
+                "_manifest_item": _failure_to_manifest_item(item, str(exc)),
+            }
 
-    summary = {"completed": reports, "failed": failures}
+    outcomes: list[tuple[int, str, dict[str, Any]]] = []
+    if file_concurrency == 1:
+        for idx, item, dest in planned:
+            outcomes.append(_run_one(idx, item, dest))
+    else:
+        with ThreadPoolExecutor(max_workers=file_concurrency) as pool:
+            futures = [pool.submit(_run_one, idx, item, dest) for idx, item, dest in planned]
+            try:
+                for fut in as_completed(futures):
+                    outcomes.append(fut.result())
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+
+    outcomes.sort(key=lambda t: t[0])
+    reports: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    failed_manifest_items: list[dict[str, Any]] = []
+
+    for _idx, kind, data in outcomes:
+        if kind == "completed":
+            reports.append(data)
+        elif kind == "skipped":
+            skipped.append(data)
+        else:
+            mi = data.pop("_manifest_item", None)
+            failures.append(data)
+            if mi is not None:
+                failed_manifest_items.append(mi)
+
+    summary: dict[str, Any] = {
+        "completed": reports,
+        "skipped": skipped,
+        "failed": failures,
+    }
+    if failures:
+        failed_manifest_path = (
+            args.failed_manifest.expanduser().resolve()
+            if args.failed_manifest is not None
+            else (out_dir / "failed_manifest.json")
+        )
+        save_json_atomic(
+            failed_manifest_path,
+            {
+                "version": 1,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "items": failed_manifest_items,
+            },
+        )
+        summary["failed_manifest"] = str(failed_manifest_path)
+
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if failures else 0
 
 
 def _cmd_openlist_query(args: argparse.Namespace, *, mode: str) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     args.relay = "openlist"
     http_client = _make_http_client(args, cfg)
     relay = _build_relay(args, cfg, http_client)
@@ -447,8 +644,37 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    edge_race_opt: bool | None = None
+    if args.edge_race:
+        edge_race_opt = True
+    elif args.no_edge_race:
+        edge_race_opt = False
+    result, code = run_setup(
+        output=args.output,
+        force=args.force,
+        non_interactive=args.non_interactive,
+        relay=args.relay,
+        worker_url=args.worker_url,
+        cf_token_file=args.cf_token_file,
+        cf_token_stdin=args.cf_token_stdin,
+        base_url=args.base_url,
+        username=args.username,
+        password_file=args.password_file,
+        password_stdin=args.password_stdin,
+        rclone_remote=args.rclone_remote,
+        concurrency=args.concurrency,
+        edge_race=edge_race_opt,
+        skip_check=args.skip_check,
+        allow_http=args.allow_http,
+    )
+    if args.non_interactive:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return code
+
+
 def _cmd_edge_check(args: argparse.Namespace) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
     rcfg = relays_cfg.get("cf-proxy", {}) if isinstance(relays_cfg.get("cf-proxy"), dict) else {}
     base_url = args.base_url or os.environ.get("DRILL_CF_WORKER_URL") or rcfg.get("worker_url")
@@ -510,7 +736,7 @@ def _cmd_edge_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    cfg = load_json_config(args.config)
+    cfg = load_effective_config(args.config)
     relays_cfg = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
     cf_proxy_cfg = relays_cfg.get("cf-proxy", {}) if isinstance(relays_cfg.get("cf-proxy"), dict) else {}
     cf_r2_cfg = relays_cfg.get("cf-r2", {}) if isinstance(relays_cfg.get("cf-r2"), dict) else {}
@@ -528,13 +754,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         or ol_cfg.get("base_url")
     )
     token_env = cf_proxy_cfg.get("token_env") or cf_r2_cfg.get("token_env") or args.cf_token_env
-    cf_token = read_secret(
-        file_path=args.cf_token_file,
-        use_stdin=args.cf_token_stdin,
-        env_name=token_env,
-        required=False,
-        label="CF Worker TRANSIT_TOKEN",
-    )
+    cf_token = _resolve_cf_token(args, cfg, "cf-proxy" if cf_proxy_cfg else "cf-r2", required=False)
     report, exit_code = run_doctor(
         worker_url=worker_url,
         cf_token=cf_token,
@@ -566,6 +786,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"drill {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_setup = sub.add_parser("setup", help="交互式或非交互式配置向导（写入 0600 凭据与 config.json）")
+    p_setup.add_argument("--output", type=Path, default=default_config_path())
+    p_setup.add_argument("--force", action="store_true")
+    p_setup.add_argument("--non-interactive", action="store_true")
+    p_setup.add_argument("--relay", choices=RELAY_CHOICES, default=None)
+    p_setup.add_argument("--worker-url", default=None)
+    p_setup.add_argument("--cf-token-file", type=Path, default=None)
+    p_setup.add_argument("--cf-token-stdin", action="store_true")
+    p_setup.add_argument("--base-url", default=None)
+    p_setup.add_argument("--username", default=None)
+    p_setup.add_argument("--password-file", type=Path, default=None)
+    p_setup.add_argument("--password-stdin", action="store_true")
+    p_setup.add_argument("--rclone-remote", default=None)
+    p_setup.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+    p_setup.add_argument("--edge-race", action="store_true")
+    p_setup.add_argument("--no-edge-race", action="store_true")
+    p_setup.add_argument("--skip-check", action="store_true")
+    p_setup.add_argument("--allow-http", action="store_true")
+
     p_probe = sub.add_parser("probe", help="探测数据源大小、HTTP Range 支持与中转状态")
     _add_common_http_args(p_probe)
     _add_source_args(p_probe)
@@ -586,8 +825,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--output", type=Path, default=None, help="单文件本地保存路径")
     p_pull.add_argument("--out-dir", type=Path, default=None, help="批量或单文件保存目录")
     p_pull.add_argument("--chunk-mib", default=None, help="分块大小 MiB（默认 auto 按文件大小自适应，或 1..2048 整数）")
+    p_pull.add_argument("--storage-mode", choices=STORAGE_CHOICES, default="auto", help="落盘模式：auto/direct（1x 磁盘偏移直写，默认）/parts（旧分块模式）")
     p_pull.add_argument("--concurrency", type=int, default=None)
+    p_pull.add_argument("--file-concurrency", type=int, default=1, help="批量清单并发文件数（1..8，受全局 --concurrency 信号量限制）")
     p_pull.add_argument("--retries", type=int, default=None)
+    p_pull.add_argument("--skip-existing", action="store_true", help="跳过已存在且通过校验的文件（幂等续跑）")
+    p_pull.add_argument("--failed-manifest", type=Path, default=None, help="自定义失败条目回吐清单路径（默认 <out-dir>/failed_manifest.json）")
     p_pull.add_argument("--continue-on-error", action="store_true")
 
     p_inspect = sub.add_parser("inspect", help="查询 OpenList 文件/目录元数据（不下载）")
@@ -606,7 +849,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--expected-sha256", default=None)
 
     p_init = sub.add_parser("init-config", help="初始化本地脱敏配置文件模板")
-    p_init.add_argument("--output", type=Path, default=Path("~/.config/drill-bit/config.json"))
+    p_init.add_argument("--output", type=Path, default=default_config_path())
     p_init.add_argument("--force", action="store_true")
 
     p_edge = sub.add_parser("edge-check", help="测速候选 Cloudflare 边缘 IP 并推荐最优 --resolve-ip")
@@ -659,6 +902,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "setup":
+            return _cmd_setup(args)
         if args.command == "probe":
             return _cmd_probe(args)
         if args.command == "stage":
