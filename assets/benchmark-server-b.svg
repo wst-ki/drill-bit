@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 460" width="880" height="460" role="img" aria-label="服务器 B（广州受限出口机房）— 各下载方式实测吞吐对比">
+<defs>
+  <linearGradient id="cardGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#081b2b"/><stop offset="100%" stop-color="#040f19"/></linearGradient>
+  <linearGradient id="goldPeak" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#f6dca3"/><stop offset="100%" stop-color="#dfa84e"/></linearGradient>
+  <linearGradient id="goldWarm" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#d8b36a"/><stop offset="100%" stop-color="#ab8642"/></linearGradient>
+  <linearGradient id="cyanPeak" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#76dfef"/><stop offset="100%" stop-color="#2b8da8"/></linearGradient>
+  <linearGradient id="cyanMid" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#48b8d0"/><stop offset="100%" stop-color="#206f87"/></linearGradient>
+  <linearGradient id="steel" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#5e92b0"/><stop offset="100%" stop-color="#38607a"/></linearGradient>
+  <linearGradient id="teal" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#53a3bd"/><stop offset="100%" stop-color="#2e6b82"/></linearGradient>
+</defs>
+<rect x="1" y="1" width="878" height="458" rx="14" fill="url(#cardGrad)" stroke="#1b3f57" stroke-width="1.5"/>
+<polygon points="1,15 1,1 28,1" fill="#f6dca3" opacity="0.85"/>
+<rect x="68" y="98" width="786" height="246" rx="8" fill="#04111c" stroke="#0e273a" stroke-width="1"/>
+<text x="34" y="42" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="18.5" font-weight="700">服务器 B（广州受限出口机房）— 各下载方式实测吞吐对比</text>
+<text x="34" y="65" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5">直连海外源站与 *.workers.dev 均不可达；所有中转方案均成功拉回并逐字节通过校验</text>
+<rect x="606" y="20" width="246" height="32" rx="16" fill="#0e293d" stroke="#dfa84e" stroke-width="1.2"/>
+<text x="729.0" y="40.5" text-anchor="middle" fill="#f6dca3" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12" font-weight="700">直连超时 → 救活 · 4.2+ TiB</text>
+<text x="34" y="90" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5" font-weight="600">吞吐速率 (MiB/s)</text>
+<line x1="74" y1="344.0" x2="848" y2="344.0" stroke="#3b6680" stroke-width="1.4"/>
+<text x="64" y="348.0" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">0</text>
+<line x1="74" y1="315.2" x2="848" y2="315.2" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="319.2" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">5</text>
+<line x1="74" y1="286.5" x2="848" y2="286.5" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="290.5" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">10</text>
+<line x1="74" y1="257.8" x2="848" y2="257.8" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="261.8" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">15</text>
+<line x1="74" y1="229.0" x2="848" y2="229.0" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="233.0" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">20</text>
+<line x1="74" y1="200.2" x2="848" y2="200.2" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="204.2" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">25</text>
+<line x1="74" y1="171.5" x2="848" y2="171.5" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="175.5" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">30</text>
+<line x1="74" y1="142.8" x2="848" y2="142.8" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="146.8" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">35</text>
+<line x1="74" y1="114.0" x2="848" y2="114.0" stroke="#133146" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="64" y="118.0" text-anchor="end" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5">40</text>
+<rect x="85.3" y="314.0" width="88.0" height="22.0" rx="5" fill="#2b1318" stroke="#7a3038" stroke-width="1"/>
+<text x="129.3" y="329.0" text-anchor="middle" fill="#e06c75" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5" font-weight="700">0 (超时/熔断)</text>
+<text x="129.3" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">direct</text>
+<text x="129.3" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">无中转直连</text>
+<text x="129.3" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">200s 超时/停滞</text>
+<rect x="195.9" y="314.0" width="88.0" height="22.0" rx="5" fill="#2b1318" stroke="#7a3038" stroke-width="1"/>
+<text x="239.9" y="329.0" text-anchor="middle" fill="#e06c75" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11.5" font-weight="700">0 (不可达)</text>
+<text x="239.9" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">workers.dev</text>
+<text x="239.9" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">无域名退路</text>
+<text x="239.9" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">两轮探测 HTTP 0</text>
+<rect x="319.5" y="317.6" width="61.9" height="26.4" rx="5" fill="url(#teal)"/>
+<rect x="319.5" y="317.6" width="61.9" height="3" rx="1.5" fill="#edf6fa" opacity="0.9"/>
+<text x="350.4" y="307.6" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="14" font-weight="700">4.6 MiB/s</text>
+<text x="350.4" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">cf-r2</text>
+<text x="350.4" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">优选 IP · 即删</text>
+<text x="350.4" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">Rust · 4 并发</text>
+<rect x="430.0" y="307.8" width="61.9" height="36.2" rx="5" fill="url(#steel)"/>
+<rect x="430.0" y="307.8" width="61.9" height="3" rx="1.5" fill="#edf6fa" opacity="0.9"/>
+<text x="461.0" y="297.8" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="14" font-weight="700">6.3 MiB/s</text>
+<text x="461.0" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">cf-proxy</text>
+<text x="461.0" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">默认 DNS</text>
+<text x="461.0" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">空载实测·易波动</text>
+<rect x="540.6" y="301.4" width="61.9" height="42.5" rx="5" fill="url(#goldPeak)"/>
+<rect x="540.6" y="301.4" width="61.9" height="3" rx="1.5" fill="#f6dca3" opacity="0.9"/>
+<text x="571.6" y="291.4" text-anchor="middle" fill="#f6dca3" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="14" font-weight="700">7.4 MiB/s</text>
+<text x="571.6" y="274.4" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10.5">免费直通最优</text>
+<text x="571.6" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">cf-proxy</text>
+<text x="571.6" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">优选 IP · 4并发</text>
+<text x="571.6" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">Rust · 零 R2</text>
+<rect x="651.2" y="292.8" width="61.9" height="51.2" rx="5" fill="url(#cyanMid)"/>
+<rect x="651.2" y="292.8" width="61.9" height="3" rx="1.5" fill="#76dfef" opacity="0.9"/>
+<text x="682.1" y="282.8" text-anchor="middle" fill="#76dfef" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="14" font-weight="700">8.9 MiB/s</text>
+<text x="682.1" y="265.8" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10.5">中位 9.0</text>
+<text x="682.1" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">OpenList+CF*</text>
+<text x="682.1" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">4.2+ TiB 均值</text>
+<text x="682.1" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">253 批持续实测</text>
+<rect x="761.8" y="143.3" width="61.9" height="200.7" rx="5" fill="url(#cyanPeak)"/>
+<rect x="761.8" y="143.3" width="61.9" height="3" rx="1.5" fill="#76dfef" opacity="0.9"/>
+<text x="792.7" y="133.3" text-anchor="middle" fill="#76dfef" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="14" font-weight="700">34.9 MiB/s</text>
+<text x="792.7" y="116.3" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10.5">生产链峰值</text>
+<text x="792.7" y="366" text-anchor="middle" fill="#edf6fa" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="12.5" font-weight="700">OpenList+CF*</text>
+<text x="792.7" y="384" text-anchor="middle" fill="#95b8cb" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">同管线峰值批</text>
+<text x="792.7" y="400" text-anchor="middle" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="10">高并发切片实测</text>
+<line x1="28" y1="418" x2="852" y2="418" stroke="#123045" stroke-width="1"/>
+<text x="34" y="440" fill="#6e92a8" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif' font-size="11">单文件测试：Sentinel-2 L2A B04.tif（152.19 MiB，晚高峰空载，SHA-256 一致）；* OpenList+CF 为 4.2+ TiB GOSAT-2 管线 253 批 / 4,763 文件连续实测。</text>
+</svg>

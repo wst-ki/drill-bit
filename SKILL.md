@@ -5,57 +5,66 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 
 # drill-bit（钻头）操作指南
 
-`drill-bit` 采用**三层模块化架构**（`数据源层 Source → 中转站层 Relay → 用户端层 Client`）与**两阶段契约**（`stage` 可选准备 + `pull` 统一拉取），让拥有不同基础设施条件的用户走统一流程完成大规模数据下载。
+`drill-bit` 采用**三层模块化架构**（`数据源层 Source → 中转站层 Relay → 用户端层 Client`）与**两阶段契约**（`stage` 可选准备 + `pull` 统一拉取），让拥有不同基础设施条件的用户组合各自模块、走统一流程完成大规模数据下载。
 
 ## 1. 根据用户手头资源选择中转模块
 
 | 用户基础设施 | 推荐 `--relay` | 机制与约束 |
 |---|---|---|
-| 免费 CF 账号 + 可托管域名（**速度首选**） | **`cf-proxy` + `--resolve-ip`** | 纯 Worker Range 透传流式代理，零 R2 存储与绑卡门槛；实测配合 `--resolve-ip` 达 `28.5 MiB/s`（`128 MiB × 8` 达 `40.7 MiB/s`） |
-| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2`** | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 拉取校验 → 立即 `DELETE`；两段串行吞吐低于 `cf-proxy`（实测 `3.5 MiB/s`） |
-| 仅有免费 CF 账号（完全无域名） | `*.workers.dev`（退路） | 实测在大陆与香港受限网络均不可达，仅限非受限网络或验证环境 |
-| 有 Colab + OneDrive / Google Drive | **`colab-rclone`** (`stage`) → **`openlist`** / **`colab-rclone`** (`pull`) | 先由 Colab + `rclone` 海外高带宽拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名或 `rclone` 断点回拉 |
-| 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取（生产链实测 `43.9 MiB/s`） |
-| 源站国内直连够快 / 海外本机运行 | **`direct`** | 无中转直连，复用同一套分块、断点续传与 SHA-256 校验引擎 |
+| 免费 CF 账号 + 可托管域名（**默认免 R2 · 速度首选**） | **`cf-proxy` + `--edge-race` / `--resolve-ip`** | 纯 Worker Range 透传流式代理，零 R2 存储、免绑卡即可部署；国内常规机房实测 **`19.5–63.8 MiB/s`**，广州受限出口实测 **`7.4 MiB/s`**（直连超时） |
+| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2` + `--edge-race`** | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 拉取校验 → 立即 `DELETE`；Rust 实测 **`4.6–9.5 MiB/s`**，适合需要 R2 分块缓冲场景 |
+| 仅有免费 CF 账号（无域名） | `*.workers.dev`（不推荐） | 实测在国内多地受限网络均不可达，仅限非受限网络或海外环境 |
+| 有 Colab + OneDrive / Google Drive | **`colab-rclone`** (`stage`) → **`openlist`** / **`colab-rclone`** (`pull`) | 先由 Colab + `rclone` 海外拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名或 `rclone` 回拉（已有 `4.2+ TiB` 生产链实测峰值 `34.9–43.9 MiB/s`） |
+| 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取（广州受限机长期均值 **`8.9 MiB/s`** / 峰值 `34.9 MiB/s`；常规机房 `43.9 MiB/s`） |
+| 什么都没有（暂未配域名的零起步用户） | 先尝试 **`direct`**，再按需补 Cloudflare 免费链路 | `direct` 保留分块并发与断点续传；若直连超时或断流，引导按免费域名 / Cloudflare 免费层指南逐步接入 `cf-proxy` 或 `colab-rclone` |
+
+> **中立前置条件提示**：
+> - **自定义域名**：仅当用户明确询问获取渠道时说明“需位于公共后缀列表 PSL 内、支持修改 NS 托管至 Cloudflare”，不推荐具体域名服务商，可提示到 Bilibili 搜索 `cloudflare托管`、`免费域名`。
+> - **R2 与银行卡**：开通 Cloudflare R2 通常需绑定国际信用卡（信用卡申请本身通常免费，R2 免费层每月含 10 GB 存储且免出口流量费），不做任何办卡或购买推荐；**不绑卡用户默认直接使用免 R2 的 `cf-proxy`（且吞吐更快）**。
 
 ## 2. 标准执行流程（先探测，再传输）
 
-> 若环境已编译或安装 Rust 二进制 `drill`（如 `rust/target/release/drill` 或 `PATH` 中的 `drill`），优先使用 `drill <子命令>`；无编译环境时使用 `python3 scripts/drill.py <子命令>`，参数与断点格式完全兼容。
+> 环境已安装 Rust 二进制 `drill` 时优先使用 `drill <子命令>`；无编译/二进制环境时使用 `python3 scripts/drill.py <子命令>`，参数、配置与 `.drill-parts/state.json` 断点格式完全兼容。
 
-1. **先 `probe` 核对大小与 Range 支持**（不写大文件到本地）：
+1. **先用 `edge-check` 筛查或传 `--edge-race` 优选入口 IP**（国内/受限网络必做）：
    ```bash
-   python3 scripts/drill.py probe \
-     --relay cf-r2 \
+   drill edge-check --base-url https://your-worker.example.com
+   ```
+   - `cf-proxy` / `cf-r2` 若不指定入口 IP，默认 DNS 在国内部分网络可能落到极慢或超时节点。
+2. **再 `probe` 核对大小与 HTTP 206 Range 支持**（不写大文件到本地）：
+   ```bash
+   drill probe \
+     --relay cf-proxy \
      --worker-url https://your-worker.example.com \
      --cf-token-env DRILL_CF_TOKEN \
+     --edge-race \
      --target 'https://example.org/dataset/scene.tif'
    ```
-   - 若 `ranged` 为 `false`，`cf-r2` 无法按块切分，改用 `--relay cf-proxy` 或两阶段 `colab-rclone`。
-2. **执行 `pull` 并发分块下载与校验**：
+   - 若使用 `cf-r2` 且 `ranged` 为 `false`，改用 `--relay cf-proxy` 或两阶段 `colab-rclone`。
+3. **执行 `pull` 并发分块下载与 SHA-256 校验**：
    ```bash
-   python3 scripts/drill.py pull \
-     --relay cf-r2 \
+   drill pull \
+     --relay cf-proxy \
      --worker-url https://your-worker.example.com \
      --cf-token-env DRILL_CF_TOKEN \
+     --edge-race \
      --target 'https://example.org/dataset/scene.tif' \
      --output ./downloads/scene.tif
    ```
-   - 默认 `--chunk-mib 128`、`--concurrency 4`（带宽充裕可试用 `8`，`≥16` 可能退化）、`--low-speed-limit 1024`、`--low-speed-time 30`。
-   - 国内/受限网络务必优选入口 IP：可直接传 `--edge-race` 自动测速，或先跑 `drill.py edge-check --base-url ...` 挑出最低延迟 IP 后传 `--resolve-ip <IP>`（不改系统 `hosts`）。
-   - 远程 SSH 跑长任务请使用 `setsid ... --cf-token-file <path> < /dev/null > drill.log 2>&1 &`，不要用 `nohup` 或 `--cf-token-stdin`。
-3. **异步 `stage` + `pull`（Colab + rclone 路线）**：
+   - 默认 `--chunk-mib 128`、`--concurrency 4`（常规带宽大文件可试用 `8`，`≥16` 可能反降）、`--low-speed-limit 1024`、`--low-speed-time 30`。
+   - 远程 SSH 跑长任务请使用 `setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin`。
+4. **异步 `stage` + `pull`（Colab + rclone 路线）**：
    ```bash
-   python3 scripts/drill.py stage \
+   drill stage \
      --list urls.txt \
      --rclone-remote onedrive:remote-sensing-staging \
      --openlist-prefix /onedrive/remote-sensing-staging \
      --out-dir ./stage-bundle
    ```
    在 Colab 运行生成的 `drill_stage.py` 产出 `staged_manifest.json` 后，本地运行 `drill pull --list staged_manifest.json`（搭配 `--relay openlist` 或 `--relay colab-rclone`）完成拉取与 SHA-256 核验。
-4. **OpenList 路径先查询再下载**：
-   下载 OpenList 文件前先用 `inspect` 或 `list` 核对真实绝对路径，不猜目录名：
+5. **OpenList 路径先查询再下载**：
    ```bash
-   python3 scripts/drill.py list \
+   drill list \
      --base-url https://your-openlist.example.com \
      --password-file ~/.config/drill-bit/openlist.pass \
      --path '/onedrive/remote-sensing'
