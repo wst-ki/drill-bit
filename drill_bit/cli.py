@@ -284,12 +284,16 @@ def _make_http_client(
             backup_note = f"，备用 {edge_ips[1:]}" if len(edge_ips) > 1 else ""
             if winner and winner.throughput_mibps is not None:
                 _safe_print(
-                    f"edge-race 选中入口 IP: {resolve_ip} (微测速 {winner.throughput_mibps:.2f} MiB/s, RTT {winner.latency_ms} ms){backup_note}"
+                    f"edge-race 选中入口 IP: {resolve_ip} (微测速 {winner.throughput_mibps:.2f} MiB/s, RTT {winner.latency_ms} ms){backup_note}",
+                    stream=sys.stderr,
                 )
             elif winner and winner.latency_ms is not None:
-                _safe_print(f"edge-race 选中入口 IP: {resolve_ip} (RTT {winner.latency_ms} ms){backup_note}")
+                _safe_print(
+                    f"edge-race 选中入口 IP: {resolve_ip} (RTT {winner.latency_ms} ms){backup_note}",
+                    stream=sys.stderr,
+                )
             else:
-                _safe_print(f"edge-race 选中入口 IP: {resolve_ip}{backup_note}")
+                _safe_print(f"edge-race 选中入口 IP: {resolve_ip}{backup_note}", stream=sys.stderr)
 
     low_speed_limit = (
         args.low_speed_limit
@@ -309,6 +313,7 @@ def _make_http_client(
         low_speed_time=low_speed_time,
         ca_file=args.ca_file,
         allow_http=args.allow_http,
+        follow_redirects=(relay_name != "openlist"),
         engine=args.engine,
     )
 

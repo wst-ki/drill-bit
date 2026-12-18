@@ -166,9 +166,13 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def _rclone_bin() -> str:
+    return shutil.which("rclone") or "rclone"
+
+
 def _rclone_stat_size(remote_path: str) -> int | None:
     proc = subprocess.run(
-        ["rclone", "lsjson", "--stat", remote_path],
+        [_rclone_bin(), "lsjson", "--stat", remote_path],
         capture_output=True,
         text=True,
     )
@@ -187,7 +191,7 @@ def _rclone_stat_size(remote_path: str) -> int | None:
 
 def _rclone_upload(local_file: Path, remote_dest: str, *, show_progress: bool = False) -> None:
     cmd = [
-        "rclone",
+        _rclone_bin(),
         "copyto",
         str(local_file),
         remote_dest,
@@ -265,7 +269,7 @@ def _try_pull_existing_manifest(remote_dir: str, manifest_out: Path) -> None:
     remote_manifest = f"{remote_dir.rstrip('/')}/{manifest_out.name}"
     proc = subprocess.run(
         [
-            "rclone",
+            _rclone_bin(),
             "copyto",
             remote_manifest,
             str(manifest_out),

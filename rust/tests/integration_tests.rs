@@ -1267,3 +1267,70 @@ async fn test_batch_skip_existing_failed_manifest_and_setup() {
     assert_eq!(cli_run(cli_skip).await.unwrap(), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_edge_race_banner_routes_to_stderr_pure_json_stdout() {
+    let base = spawn_http_server(|_m, path, _h, _b, stream| {
+        if path.starts_with("/health") {
+            write_http_resp(stream, 200, "OK", &[], b"{\"ok\":true}");
+            return;
+        }
+        if path.starts_with("/probe") {
+            write_http_resp(stream, 200, "OK", &[], &vec![b'P'; 64 * 1024]);
+            return;
+        }
+        if path.starts_with("/proxy?") {
+            write_http_resp(
+                stream,
+                206,
+                "Partial Content",
+                &[("Content-Range", "bytes 0-0/1024".to_string())],
+                b"x",
+            );
+            return;
+        }
+        write_http_resp(stream, 404, "Not Found", &[], b"{}");
+    });
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let worker_url = format!("http://localhost:{port}");
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-edge-stderr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tok = tmp.join("tok");
+    std::fs::write(&tok, "dummy-token\n").unwrap();
+    let cands = tmp.join("cands.txt");
+    std::fs::write(&cands, "127.0.0.1\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_drill");
+    let out = std::process::Command::new(bin)
+        .env("DRILL_NO_DEFAULT_CONFIG", "1")
+        .args([
+            "probe",
+            "--relay",
+            "cf-proxy",
+            "--worker-url",
+            &worker_url,
+            "--cf-token-file",
+            tok.to_str().unwrap(),
+            "--edge-race",
+            "--edge-candidates-file",
+            cands.to_str().unwrap(),
+            "--edge-speed-bytes",
+            "65536",
+            "--allow-http",
+            "--target",
+            "http://example.invalid/sample.bin",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr} stdout={stdout}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure JSON");
+    assert_eq!(parsed["size"], 1024);
+    assert!(!stdout.contains("edge-race 选中入口 IP"));
+    assert!(stderr.contains("edge-race 选中入口 IP"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

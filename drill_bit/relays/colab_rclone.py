@@ -118,9 +118,10 @@ class ColabRcloneRelay(RelayAdapter):
     def probe(self, target: SourceTarget) -> ProbeInfo:
         remote_src = self._remote_path(target)
         size = target.expected_size
-        if shutil.which("rclone"):
+        rclone_bin = shutil.which("rclone")
+        if rclone_bin:
             proc = subprocess.run(
-                ["rclone", "lsjson", "--stat", remote_src],
+                [rclone_bin, "lsjson", "--stat", remote_src],
                 capture_output=True,
                 text=True,
             )
@@ -156,7 +157,8 @@ class ColabRcloneRelay(RelayAdapter):
         shared_semaphore: threading.Semaphore | None = None,
         progress_prefix: str = "",
     ) -> dict:
-        if not shutil.which("rclone"):
+        rclone_bin = shutil.which("rclone")
+        if not rclone_bin:
             raise DownloadError("本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone")
         dest = Path(output).absolute()
         if dest.exists() or dest.is_symlink():
@@ -168,7 +170,7 @@ class ColabRcloneRelay(RelayAdapter):
         started = time.monotonic()
         proc = subprocess.run(
             [
-                "rclone",
+                rclone_bin,
                 "copyto",
                 remote_src,
                 str(dest),
@@ -204,6 +206,7 @@ class ColabRcloneRelay(RelayAdapter):
             "concurrency": concurrency,
             "chunk_mib": chunk_mib,
             "chunk_mode": "rclone",
+            "storage_mode": "rclone",
             "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
             "download_MiBps": round(actual_size / 1_048_576 / elapsed, 3) if elapsed > 0 else None,
             "mode": "rclone",

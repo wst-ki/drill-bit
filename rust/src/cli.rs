@@ -488,19 +488,19 @@ async fn make_http_clients(
             let winner = ranked.iter().find(|r| r.ip == best_ip);
             match winner {
                 Some(w) if w.throughput_mibps.is_some() => {
-                    println!(
+                    eprintln!(
                         "edge-race 选中入口 IP: {best_ip} (微测速 {:.2} MiB/s, RTT {} ms){backup_note}",
                         w.throughput_mibps.unwrap(),
                         w.latency_ms.unwrap_or(0.0)
                     );
                 }
                 Some(w) if w.latency_ms.is_some() => {
-                    println!(
+                    eprintln!(
                         "edge-race 选中入口 IP: {best_ip} (RTT {} ms){backup_note}",
                         w.latency_ms.unwrap()
                     );
                 }
-                _ => println!("edge-race 选中入口 IP: {best_ip}{backup_note}"),
+                _ => eprintln!("edge-race 选中入口 IP: {best_ip}{backup_note}"),
             }
         }
     }

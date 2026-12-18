@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -265,6 +265,82 @@ class EdgeSelectionTests(unittest.TestCase):
         self.assertEqual(best, "172.67.68.1")
         self.assertEqual(ranked[0].ip, "172.67.68.1")
         self.assertGreater(ranked[0].throughput_mibps, ranked[1].throughput_mibps)
+
+    def test_edge_race_banner_goes_to_stderr_leaving_stdout_pure_json(self):
+        class MockWorker(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path.startswith("/health"):
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/probe"):
+                    body = b"P" * (64 * 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/proxy?"):
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 0-0/1024")
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockWorker)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://localhost:{srv.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tok = Path(tmp) / "tok"
+                tok.write_text("dummy-token\n", encoding="utf-8")
+                cands = Path(tmp) / "cands.txt"
+                cands.write_text("127.0.0.1\n", encoding="utf-8")
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"DRILL_NO_DEFAULT_CONFIG": "1"}),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = cli_main(
+                        [
+                            "probe",
+                            "--relay",
+                            "cf-proxy",
+                            "--worker-url",
+                            base_url,
+                            "--cf-token-file",
+                            str(tok),
+                            "--edge-race",
+                            "--edge-candidates-file",
+                            str(cands),
+                            "--edge-speed-bytes",
+                            "65536",
+                            "--allow-http",
+                            "--engine",
+                            "stdlib",
+                            "--target",
+                            "http://example.invalid/sample.bin",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                parsed = json.loads(out_buf.getvalue())
+                self.assertEqual(parsed["size"], 1024)
+                self.assertNotIn("edge-race 选中入口 IP", out_buf.getvalue())
+                self.assertIn("edge-race 选中入口 IP", err_buf.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

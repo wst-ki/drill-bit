@@ -65,7 +65,7 @@ class ColabStageTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 22, "", "")
                 out_path.write_bytes(f"DATA:{url}".encode("utf-8"))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[0] == "rclone" and cmd[1] == "copyto":
+            if Path(cmd[0]).name == "rclone" and cmd[1] == "copyto":
                 src, dst = cmd[2], cmd[3]
                 if src.startswith("onedrive:"):
                     if src in remote_files:
@@ -74,7 +74,7 @@ class ColabStageTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "not found")
                 remote_files[dst] = Path(src).read_bytes()
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[0] == "rclone" and cmd[1] == "lsjson":
+            if Path(cmd[0]).name == "rclone" and cmd[1] == "lsjson":
                 target = cmd[3]
                 if target in remote_files:
                     body = json.dumps({"Size": len(remote_files[target]), "IsDir": False})
@@ -156,7 +156,7 @@ class ColabStageTests(unittest.TestCase):
                 out_path = Path(cmd[cmd.index("-o") + 1])
                 out_path.write_bytes(f"BODY:{url}".encode("utf-8"))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[0] == "rclone" and cmd[1] == "copyto":
+            if Path(cmd[0]).name == "rclone" and cmd[1] == "copyto":
                 uploaded[cmd[3]] = Path(cmd[2]).read_bytes()
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(f"unexpected cmd: {cmd}")

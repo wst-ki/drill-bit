@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 if os.name == "nt":
     import msvcrt  # type: ignore[import-not-found]
@@ -109,6 +109,7 @@ class HttpClient:
         low_speed_time: int = 30,
         ca_file: Path | None = None,
         allow_http: bool = False,
+        follow_redirects: bool = False,
         engine: str = "auto",
     ) -> None:
         if timeout <= 0:
@@ -122,6 +123,7 @@ class HttpClient:
         if self.ca_file and not self.ca_file.is_file():
             raise DownloadError(f"CA 证书文件不存在: {self.ca_file}")
         self.allow_http = allow_http
+        self.follow_redirects = follow_redirects
 
         pool: list[str] = []
         seen: set[str] = set()
@@ -250,6 +252,11 @@ class HttpClient:
             "silent",
             "show-error",
         ]
+        if self.follow_redirects:
+            config += [
+                "location",
+                "max-redirs = 10",
+            ]
         if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
             config += [
                 f"speed-limit = {self.low_speed_limit}",
@@ -331,7 +338,7 @@ class HttpClient:
             ]
             try:
                 proc = subprocess.run(
-                    ["curl", "-q", "--noproxy", "*", "--proto", proto, "--config", "-"],
+                    ["curl", "-q", "--noproxy", "*", "--proto", proto, "--proto-redir", proto, "--config", "-"],
                     input="\n".join(config),
                     text=True,
                     capture_output=True,
@@ -369,7 +376,7 @@ class HttpClient:
             "dump-header = " + _quoted(header_file),
         ]
         proc = subprocess.Popen(
-            ["curl", "-q", "--noproxy", "*", "--proto", proto, "--config", "-"],
+            ["curl", "-q", "--noproxy", "*", "--proto", proto, "--proto-redir", proto, "--config", "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -467,9 +474,11 @@ class HttpClient:
         probe_mode: bool = False,
         on_bytes: Callable[[int], None] | None = None,
     ) -> HttpResponse:
-        parsed = urlsplit(url)
-        if parsed.scheme not in (("http", "https") if self.allow_http else ("https",)):
+        allowed_schemes = ("http", "https") if self.allow_http else ("https",)
+        orig_parsed = urlsplit(url)
+        if orig_parsed.scheme not in allowed_schemes:
             raise DownloadError("不支持的 URL 协议")
+        orig_hostname = orig_parsed.hostname or ""
         req_headers = dict(headers or {})
         body_bytes: bytes | None = None
         if json_payload is not None:
@@ -480,135 +489,165 @@ class HttpClient:
         if byte_range is not None:
             req_headers["Range"] = f"bytes={byte_range}"
 
-        host = parsed.hostname or ""
-        port = parsed.port or (80 if parsed.scheme == "http" else 443)
         active_ip = self.current_edge_ip()
-        connect_host = active_ip.strip("[]") if active_ip else host
-        path_with_query = parsed.path or "/"
-        if parsed.query:
-            path_with_query += "?" + parsed.query
-
-        ssl_ctx = None
-        if parsed.scheme == "https":
-            ssl_ctx = ssl.create_default_context(
-                cafile=str(self.ca_file) if self.ca_file else None
-            )
-
+        ssl_ctx = ssl.create_default_context(cafile=str(self.ca_file) if self.ca_file else None)
         sock_timeout = (
             min(self.timeout, max(1, self.low_speed_time))
             if (not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0)
             else self.timeout
         )
         deadline = time.monotonic() + self.timeout
-        conn: http.client.HTTPConnection | None = None
-        resp_status = 0
-        resp_headers: dict[str, str] = {}
-        total = 0
-        try:
-            if parsed.scheme == "https":
-                conn = _SNIHTTPSConnection(
-                    connect_host,
-                    port=port,
-                    timeout=sock_timeout,
-                    context=ssl_ctx,
-                    sni_hostname=host,
-                )
-                req_headers.setdefault("Host", parsed.netloc)
-            else:
-                conn = http.client.HTTPConnection(connect_host, port=port, timeout=sock_timeout)
-                req_headers.setdefault("Host", parsed.netloc)
+        current_url = url
+        redirects_followed = 0
+        max_redirects = 10
 
-            conn.request(method, path_with_query, body=body_bytes, headers=req_headers)
-            resp = conn.getresponse()
-            resp_status = resp.status
-            resp_headers = {k.lower(): v.strip() for k, v in resp.getheaders()}
-            if probe_mode and resp.status == 200:
-                return HttpResponse(rc=0, status=200, headers=resp_headers, data=None)
+        while True:
+            parsed = urlsplit(current_url)
+            if parsed.scheme not in allowed_schemes:
+                raise DownloadError("不支持的 URL 协议")
+            host = parsed.hostname or ""
+            port = parsed.port or (80 if parsed.scheme == "http" else 443)
+            connect_host = active_ip.strip("[]") if (active_ip and host == orig_hostname) else host
+            path_with_query = parsed.path or "/"
+            if parsed.query:
+                path_with_query += "?" + parsed.query
+            hop_headers = {k: v for k, v in req_headers.items() if k.lower() != "host"}
+            hop_headers["Host"] = parsed.netloc
 
-            # Guard direct offset writes so unexpected status or Content-Range bodies never corrupt data.downloading.
-            if target_offset is not None:
-                if expected_status is not None and resp.status != expected_status:
-                    return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None, bytes_written=0)
-                if expected_content_range is not None and resp_headers.get("content-range") != expected_content_range:
-                    return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None, bytes_written=0)
-
-            cl_raw = resp_headers.get("content-length")
-            expected_len = int(cl_raw) if (cl_raw and cl_raw.isdigit()) else None
-            if expected_len is not None and expected_len > max_bytes:
-                raise DownloadError(f"响应长度 {expected_len} 超过上限 {max_bytes}")
-
-            window_bytes = 0
-            window_started = time.monotonic()
-            chunks: list[bytes] = []
-
-            def _read_bounded() -> bytes:
-                nonlocal total, window_bytes, window_started
-                if time.monotonic() > deadline:
-                    raise TimeoutError("request deadline exceeded")
-                buf = resp.read(256 * 1024)
-                if not buf:
-                    return b""
-                total += len(buf)
-                if total > max_bytes:
-                    raise DownloadError(f"响应字节数超过上限 {max_bytes}")
-                if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
-                    window_bytes += len(buf)
-                    elapsed_win = time.monotonic() - window_started
-                    if elapsed_win >= self.low_speed_time:
-                        if window_bytes / elapsed_win < self.low_speed_limit:
-                            raise TimeoutError("low speed stall detected")
-                        window_bytes = 0
-                        window_started = time.monotonic()
-                return buf
-
-            if target is not None:
-                if target_offset is not None:
-                    with Path(target).open("r+b") as handle:
-                        handle.seek(target_offset)
-                        while True:
-                            buf = _read_bounded()
-                            if not buf:
-                                break
-                            handle.write(buf)
-                            if on_bytes is not None:
-                                on_bytes(len(buf))
-                        handle.flush()
+            conn: http.client.HTTPConnection | None = None
+            resp_status = 0
+            resp_headers: dict[str, str] = {}
+            total = 0
+            try:
+                if parsed.scheme == "https":
+                    conn = _SNIHTTPSConnection(
+                        connect_host,
+                        port=port,
+                        timeout=sock_timeout,
+                        context=ssl_ctx,
+                        sni_hostname=host,
+                    )
                 else:
-                    with Path(target).open("wb") as handle:
-                        while True:
-                            buf = _read_bounded()
-                            if not buf:
-                                break
-                            handle.write(buf)
-                            if on_bytes is not None:
-                                on_bytes(len(buf))
-                        handle.flush()
-                rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
-                return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=None, bytes_written=total)
+                    conn = http.client.HTTPConnection(connect_host, port=port, timeout=sock_timeout)
 
-            while True:
-                buf = _read_bounded()
-                if not buf:
-                    break
-                chunks.append(buf)
-            rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
-            return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=b"".join(chunks), bytes_written=total)
-        except DownloadError:
-            raise
-        except (OSError, TimeoutError, socket.error, http.client.HTTPException, ssl.SSLError):
-            return HttpResponse(
-                rc=28,
-                status=resp_status,
-                headers=resp_headers,
-                data=None,
-                bytes_written=total,
-            )
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                conn.request(method, path_with_query, body=body_bytes, headers=hop_headers)
+                resp = conn.getresponse()
+                resp_status = resp.status
+                resp_headers = {k.lower(): v.strip() for k, v in resp.getheaders()}
+
+                if (
+                    self.follow_redirects
+                    and resp_status in (301, 302, 303, 307, 308)
+                    and resp_headers.get("location")
+                ):
+                    redirects_followed += 1
+                    if redirects_followed > max_redirects:
+                        raise DownloadError("重定向次数超过上限（10）")
+                    next_url = urljoin(current_url, resp_headers["location"])
+                    next_parsed = urlsplit(next_url)
+                    if next_parsed.scheme not in allowed_schemes:
+                        raise DownloadError("不支持的 URL 协议")
+                    next_port = next_parsed.port or (80 if next_parsed.scheme == "http" else 443)
+                    if (next_parsed.scheme, next_parsed.hostname, next_port) != (parsed.scheme, host, port):
+                        req_headers = {
+                            k: v
+                            for k, v in req_headers.items()
+                            if k.lower() not in {"authorization", "cookie"}
+                        }
+                    if resp_status == 303 or (resp_status in (301, 302) and method == "POST"):
+                        method = "GET"
+                        body_bytes = None
+                        req_headers = {k: v for k, v in req_headers.items() if k.lower() != "content-type"}
+                    current_url = next_url
+                    continue
+
+                if probe_mode and resp.status == 200:
+                    return HttpResponse(rc=0, status=200, headers=resp_headers, data=None)
+
+                # Guard direct offset writes so unexpected status or Content-Range bodies never corrupt data.downloading.
+                if target_offset is not None:
+                    if expected_status is not None and resp.status != expected_status:
+                        return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None, bytes_written=0)
+                    if expected_content_range is not None and resp_headers.get("content-range") != expected_content_range:
+                        return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None, bytes_written=0)
+
+                cl_raw = resp_headers.get("content-length")
+                expected_len = int(cl_raw) if (cl_raw and cl_raw.isdigit()) else None
+                if expected_len is not None and expected_len > max_bytes:
+                    raise DownloadError(f"响应长度 {expected_len} 超过上限 {max_bytes}")
+
+                window_bytes = 0
+                window_started = time.monotonic()
+                chunks: list[bytes] = []
+
+                def _read_bounded() -> bytes:
+                    nonlocal total, window_bytes, window_started
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("request deadline exceeded")
+                    buf = resp.read(256 * 1024)
+                    if not buf:
+                        return b""
+                    total += len(buf)
+                    if total > max_bytes:
+                        raise DownloadError(f"响应字节数超过上限 {max_bytes}")
+                    if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
+                        window_bytes += len(buf)
+                        elapsed_win = time.monotonic() - window_started
+                        if elapsed_win >= self.low_speed_time:
+                            if window_bytes / elapsed_win < self.low_speed_limit:
+                                raise TimeoutError("low speed stall detected")
+                            window_bytes = 0
+                            window_started = time.monotonic()
+                    return buf
+
+                if target is not None:
+                    if target_offset is not None:
+                        with Path(target).open("r+b") as handle:
+                            handle.seek(target_offset)
+                            while True:
+                                buf = _read_bounded()
+                                if not buf:
+                                    break
+                                handle.write(buf)
+                                if on_bytes is not None:
+                                    on_bytes(len(buf))
+                            handle.flush()
+                    else:
+                        with Path(target).open("wb") as handle:
+                            while True:
+                                buf = _read_bounded()
+                                if not buf:
+                                    break
+                                handle.write(buf)
+                                if on_bytes is not None:
+                                    on_bytes(len(buf))
+                            handle.flush()
+                    rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
+                    return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=None, bytes_written=total)
+
+                while True:
+                    buf = _read_bounded()
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
+                return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=b"".join(chunks), bytes_written=total)
+            except DownloadError:
+                raise
+            except (OSError, TimeoutError, socket.error, http.client.HTTPException, ssl.SSLError):
+                return HttpResponse(
+                    rc=28,
+                    status=resp_status,
+                    headers=resp_headers,
+                    data=None,
+                    bytes_written=total,
+                )
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
 
 class _SNIHTTPSConnection(http.client.HTTPSConnection):
@@ -840,6 +879,12 @@ class _ProgressTracker:
                 now = time.monotonic()
                 if now - self.last_render >= 0.2:
                     self._render_locked(now, final=False)
+
+    def sub_bytes(self, delta: int) -> None:
+        if delta <= 0:
+            return
+        with self._lock:
+            self.live_bytes = max(0, self.live_bytes - delta)
 
     def set_done_parts(self, done_parts: int, done_bytes: int) -> None:
         with self._lock:
@@ -1128,9 +1173,9 @@ def run_chunked_download(
                             # Keep progress bar accurate for bytes not saved as partial progress.
                             excess = attempt_streamed - exc.written_bytes
                             if excess > 0:
-                                tracker.add_bytes(-excess)
+                                tracker.sub_bytes(excess)
                         elif attempt_streamed > 0:
-                            tracker.add_bytes(-attempt_streamed)
+                            tracker.sub_bytes(attempt_streamed)
 
                         rotated_to = None
                         if attempt < retries and on_retry_rotate is not None:

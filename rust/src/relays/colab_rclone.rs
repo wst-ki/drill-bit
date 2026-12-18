@@ -157,10 +157,15 @@ impl ColabRcloneRelay {
     pub async fn probe(&self, target: &SourceTarget) -> Result<ProbeInfo> {
         let remote_src = self.remote_path(target)?;
         let mut size = target.expected_size;
-        match Command::new("rclone")
-            .args(["lsjson", "--stat", &remote_src])
-            .output()
-        {
+        let remote_for_cmd = remote_src.clone();
+        let probe_cmd = tokio::task::spawn_blocking(move || {
+            Command::new("rclone")
+                .args(["lsjson", "--stat", &remote_for_cmd])
+                .output()
+        })
+        .await
+        .map_err(|e| DrillError::Download(format!("rclone 探测线程异常: {e}")))?;
+        match probe_cmd {
             Ok(out) => {
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -225,27 +230,35 @@ impl ColabRcloneRelay {
 
         let remote_src = self.remote_path(target)?;
         let started = Instant::now();
-        let output_res = Command::new("rclone")
-            .args([
-                "copyto",
-                &remote_src,
-                &dest.to_string_lossy(),
-                "--multi-thread-cutoff",
-                "16M",
-                "--multi-thread-streams",
-                &concurrency.to_string(),
-                "--retries",
-                &(retries + 1).max(1).to_string(),
-                "--low-level-retries",
-                "5",
-            ])
-            .output()
-            .map_err(|_| {
-                DrillError::Download(
-                    "本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone"
-                        .to_string(),
-                )
-            })?;
+        let remote_for_cmd = remote_src.clone();
+        let dest_str = dest.to_string_lossy().into_owned();
+        let retries_arg = (retries + 1).max(1).to_string();
+        let conc_arg = concurrency.to_string();
+        let output_res = tokio::task::spawn_blocking(move || {
+            Command::new("rclone")
+                .args([
+                    "copyto",
+                    &remote_for_cmd,
+                    &dest_str,
+                    "--multi-thread-cutoff",
+                    "16M",
+                    "--multi-thread-streams",
+                    &conc_arg,
+                    "--retries",
+                    &retries_arg,
+                    "--low-level-retries",
+                    "5",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| DrillError::Download(format!("rclone 执行线程异常: {e}")))?
+        .map_err(|_| {
+            DrillError::Download(
+                "本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone"
+                    .to_string(),
+            )
+        })?;
         if !output_res.status.success() {
             let stderr = String::from_utf8_lossy(&output_res.stderr);
             let snippet: String = stderr.trim().chars().take(300).collect();

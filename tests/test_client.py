@@ -13,6 +13,7 @@ from pathlib import Path
 from drill_bit.client import (
     DownloadError,
     HttpClient,
+    _ProgressTracker,
     _RetryablePartError,
     choose_adaptive_chunk_mib,
     resolve_chunk_mib,
@@ -432,6 +433,102 @@ class ClientEngineTests(unittest.TestCase):
             self.assertEqual(report["resumed_bytes"], 2 * 1024 * 1024)
             self.assertEqual(calls.count(0), 1)
             self.assertEqual(calls.count(1), 1)
+
+    def test_progress_tracker_sub_bytes_rollback(self):
+        tracker = _ProgressTracker(
+            total_size=10_000,
+            total_parts=2,
+            initial_done_bytes=0,
+            initial_done_parts=0,
+            enabled=False,
+        )
+        tracker.add_bytes(1000)
+        tracker.sub_bytes(400)
+        self.assertEqual(tracker.live_bytes, 600)
+        tracker.sub_bytes(9999)
+        self.assertEqual(tracker.live_bytes, 0)
+        tracker.add_bytes(-50)
+        self.assertEqual(tracker.live_bytes, 0)
+
+    def test_follow_redirects_curl_and_stdlib(self):
+        payload = bytes((i * 17 + 3) % 256 for i in range(256 * 1024))
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        seen_auth: list[str | None] = []
+        lock = threading.Lock()
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                with lock:
+                    seen_auth.append(self.headers.get("Authorization"))
+                rng = self.headers.get("Range")
+                if rng:
+                    m = re.match(r"^bytes=(\d+)-(\d+)$", rng)
+                    if not m:
+                        self.send_response(416)
+                        self.end_headers()
+                        return
+                    start, end = int(m.group(1)), min(int(m.group(2)), len(payload) - 1)
+                    chunk = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+        target_port = target_srv.server_address[1]
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                # Cross-origin redirect: localhost -> 127.0.0.1 (different host/port)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/asset.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        redir_url = f"http://localhost:{redir_srv.server_address[1]}/redirect.bin"
+
+        try:
+            for engine in ("curl", "stdlib"):
+                with lock:
+                    seen_auth.clear()
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / f"redir_{engine}.bin"
+                    client = HttpClient(allow_http=True, follow_redirects=True, engine=engine)
+                    relay = DirectRelay(client)
+                    report = relay.pull(
+                        SourceTarget(
+                            kind="http",
+                            source=redir_url,
+                            expected_sha256=expected_sha,
+                            headers={"Authorization": "Bearer secret-upstream-tok"},
+                        ),
+                        out,
+                        chunk_mib=1,
+                        concurrency=1,
+                    )
+                    self.assertEqual(out.read_bytes(), payload)
+                    self.assertEqual(report["sha256"], expected_sha)
+                    self.assertTrue(all(a is None for a in seen_auth), f"{engine} leaked auth header: {seen_auth}")
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
 
 
 if __name__ == "__main__":
