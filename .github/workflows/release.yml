@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+            bin: drill
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+            bin: drill
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: drill
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: drill
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            bin: drill.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        working-directory: rust
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Unix tarball
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist
+          tar -C "rust/target/${{ matrix.target }}/release" -czf "dist/drill-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+
+      - name: Package Windows zip
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -Path "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/drill-${env:RELEASE_TAG}-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drill-${{ matrix.target }}
+          path: dist/drill-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum drill-* > SHA256SUMS.txt
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" drill-* SHA256SUMS.txt --clobber
+          else
+            gh release create "${RELEASE_TAG}" drill-* SHA256SUMS.txt --title "drill-bit ${RELEASE_TAG}" --generate-notes
+          fi

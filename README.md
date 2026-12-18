@@ -108,11 +108,17 @@
 ### 第一步：安装 `drill` 客户端（三选一）
 
 #### 方式 A：一行脚本安装预编译 Rust 二进制（推荐主力，免配环境）
-支持 **Linux x86_64** 与 **Apple Silicon macOS (`arm64`)**，自带 `SHA-256` 校验，装至 `~/.local/bin/drill`：
-```bash
-curl -fsSL https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.sh | sh
-```
-（也可直接从 [GitHub Releases](https://github.com/wst-ki/drill-bit/releases) 手动下载对应 `.tar.gz` 与 `SHA256SUMS.txt`。）
+支持 **Linux (`x86_64` / `aarch64`)**、**macOS (`arm64` / `x86_64`)** 与 **Windows (`x86_64`)**，自带 `SHA-256` 校验：
+
+- **Linux / macOS**（装至 `~/.local/bin/drill`）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.sh | sh
+  ```
+- **Windows PowerShell**（装至 `%LOCALAPPDATA%\drill-bit\bin\drill.exe`，可加 `-AddToPath` 自动写入用户环境变量）：
+  ```powershell
+  irm https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.ps1 | iex
+  ```
+（也可直接从 [GitHub Releases](https://github.com/wst-ki/drill-bit/releases) 手动下载对应归档与 `SHA256SUMS.txt`。）
 
 #### 方式 B：从源码编译 Rust 原生客户端（纯 `rustls`，不依赖系统 OpenSSL）
 ```bash
@@ -151,12 +157,19 @@ chmod 600 ~/.config/drill-bit/transit.token
 
 ### 第三步：常用命令实战
 
+#### 0. 一键体检网络、Worker 鉴权与推荐路线（`drill doctor`）
+```bash
+# 不确定当前网络适合直连、cf-proxy 还是 OpenList？先跑一次体检：
+drill doctor --worker-url https://your-worker.example.com --cf-token-file ~/.config/drill-bit/transit.token
+# 给 AI Agent 或脚本解析时可加 --json，跳过外网测试可加 --skip-direct
+```
+
 #### 1. 优选 CF 入口 IP 并一键试跑公开 Sentinel-2 遥感样本
 ```bash
-# 先测速筛查对你当前网络延迟最低且返回 HTTP 200（非 403）的 CF 边缘 IP
-drill edge-check --base-url https://your-worker.example.com
+# 两阶段优选：先并发探 /health 筛 RTT，再对前 3 个节点做 1 MiB /probe 微测速（老版 Worker 自动回退 RTT）
+drill edge-check --base-url https://your-worker.example.com --cf-token-file ~/.config/drill-bit/transit.token
 
-# 或直接在 pull 时加 --edge-race 自动优选并拉取（128 MiB 分块 × 4 并发）
+# 或直接在 pull 时加 --edge-race 自动优选并拉取（默认自适应分块 × 4 并发）
 drill pull \
   --relay cf-proxy \
   --worker-url https://your-worker.example.com \
@@ -165,6 +178,7 @@ drill pull \
   --target 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif' \
   --output ./downloads/B04.tif
 ```
+> **关于默认自适应分块（`--chunk-mib auto`）**：自 `0.2.0` 起，不传 `--chunk-mib` 时客户端按文件大小与并发度自动选择 `4–128 MiB` 分块（如 `152 MiB` 4 并发选 `32 MiB`，`≥512 MiB` 选 `128 MiB`），同时兼容旧版固定分块中断留下的 `.drill-parts` 无缝续传；如需强制固定分块，显式传 `--chunk-mib 128` 即可。
 
 #### 2. 先探测大小与 Range 支持，或访问需要鉴权的数据源（如 NASA Earthdata / 私有仓库）
 ```bash
@@ -244,7 +258,8 @@ drill-bit/
 │   ├── cf-worker/              # Cloudflare Worker 模板（默认零 R2 免绑卡，可选开 R2）
 │   └── colab-rclone/           # Colab + rclone 两阶段 stage 脚本与指南
 ├── scripts/
-│   ├── install.sh              # 一键安装预编译 Rust 客户端（含 SHA-256 校验）
+│   ├── install.sh              # Linux/macOS 一键安装预编译 Rust 客户端（SHA-256 校验）
+│   ├── install.ps1             # Windows PowerShell 一键安装预编译 drill.exe
 │   ├── drill.py                # 零安装 Python 单命令启动器
 │   └── check_public_hygiene.py # 公开仓脱敏与密钥检查守卫
 └── tests/                      # 离线单元测试

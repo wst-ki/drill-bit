@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::error::{DrillError, Result};
 
@@ -14,10 +15,69 @@ pub const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 pub const DEFAULT_LOW_SPEED_LIMIT: u64 = 1024;
 pub const DEFAULT_LOW_SPEED_TIME: u64 = 30;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkSizeSetting {
+    Auto,
+    Fixed(usize),
+}
+
+impl ChunkSizeSetting {
+    pub fn as_option(self) -> Option<usize> {
+        match self {
+            ChunkSizeSetting::Auto => None,
+            ChunkSizeSetting::Fixed(n) => Some(n),
+        }
+    }
+}
+
+impl FromStr for ChunkSizeSetting {
+    type Err = DrillError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(ChunkSizeSetting::Auto);
+        }
+        let n: usize = trimmed.parse().map_err(|_| {
+            DrillError::Config(format!("无效的 chunk_mib 值: {s}（需为 'auto' 或 1..2048 整数）"))
+        })?;
+        if !(1..=2048).contains(&n) {
+            return Err(DrillError::Config(
+                "chunk_mib 整数范围必须为 1..2048".to_string(),
+            ));
+        }
+        Ok(ChunkSizeSetting::Fixed(n))
+    }
+}
+
+impl<'de> Deserialize<'de> for ChunkSizeSetting {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawChunk {
+            Str(String),
+            Num(u64),
+        }
+
+        match RawChunk::deserialize(deserializer)? {
+            RawChunk::Str(s) => s.parse().map_err(serde::de::Error::custom),
+            RawChunk::Num(n) => {
+                if !(1..=2048).contains(&n) {
+                    return Err(serde::de::Error::custom("chunk_mib 整数范围必须为 1..2048"));
+                }
+                Ok(ChunkSizeSetting::Fixed(n as usize))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct AppConfig {
     pub default_relay: Option<String>,
-    pub chunk_mib: Option<usize>,
+    pub chunk_mib: Option<ChunkSizeSetting>,
     pub concurrency: Option<usize>,
     pub max_r2_inflight_gib: Option<f64>,
     pub retries: Option<usize>,

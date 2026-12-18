@@ -1,6 +1,6 @@
 {
   "default_relay": "cf-proxy",
-  "chunk_mib": 128,
+  "chunk_mib": "auto",
   "concurrency": 4,
   "max_r2_inflight_gib": 5.0,
   "retries": 2,

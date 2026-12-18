@@ -44,7 +44,7 @@ impl RelayKind {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {

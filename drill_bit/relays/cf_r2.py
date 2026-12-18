@@ -5,7 +5,13 @@ import json
 import threading
 from pathlib import Path
 
-from ..client import DownloadError, HttpClient, _RetryablePartError, run_chunked_download
+from ..client import (
+    DownloadError,
+    HttpClient,
+    _RetryablePartError,
+    resolve_chunk_mib,
+    run_chunked_download,
+)
 from ..source import SourceTarget, validate_base_origin
 from .base import ProbeInfo, RelayAdapter
 
@@ -93,13 +99,14 @@ class CfR2Relay(RelayAdapter):
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:
         if target.kind != "http":
             raise DownloadError("cf-r2 仅支持 HTTP(S) URL")
-        plan = self._create_plan(target, chunk_mib)
+        initial_chunk_mib = chunk_mib if chunk_mib is not None else 128
+        plan = self._create_plan(target, initial_chunk_mib)
         size = int(plan["size"])
         job_id = str(plan["job_id"])
         ranged = bool(plan.get("ranged", True))
@@ -108,14 +115,22 @@ class CfR2Relay(RelayAdapter):
         if not ranged:
             raise DownloadError("上游不支持 HTTP 206 Range，无法走 cf-r2 分块；请改用 --relay cf-proxy 或 colab-rclone")
 
-        max_inflight_parts = max(1, int((self.max_inflight_gib * 1024) // chunk_mib))
+        eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
+        if chunk_mib is None:
+            max_r2_chunk_mib = max(1, int(self.max_inflight_gib * 1024))
+            eff_chunk_mib = min(eff_chunk_mib, max_r2_chunk_mib)
+        if eff_chunk_mib != initial_chunk_mib:
+            plan = self._create_plan(target, eff_chunk_mib)
+            job_id = str(plan["job_id"])
+
+        max_inflight_parts = max(1, int((self.max_inflight_gib * 1024) // eff_chunk_mib))
         r2_slots = threading.Semaphore(max_inflight_parts)
         identity = {
             "relay": self.name,
             "worker": self.base,
             "url": target.source,
             "size": size,
-            "chunk_mib": chunk_mib,
+            "chunk_mib": eff_chunk_mib,
         }
 
         def fetch_r2_part(index: int, _start: int, _end: int, count: int, pending_path: Path) -> None:
@@ -162,7 +177,8 @@ class CfR2Relay(RelayAdapter):
             total_size=size,
             identity=identity,
             fetch_part=fetch_r2_part,
-            chunk_mib=chunk_mib,
+            chunk_mib=eff_chunk_mib,
+            chunk_mode=chunk_mode,
             concurrency=concurrency,
             retries=retries,
             expected_sha256=target.expected_sha256,

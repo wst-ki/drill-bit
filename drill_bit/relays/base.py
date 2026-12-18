@@ -29,7 +29,7 @@ class RelayAdapter:
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:

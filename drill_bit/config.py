@@ -21,6 +21,30 @@ DEFAULT_LOW_SPEED_LIMIT = 1024
 DEFAULT_LOW_SPEED_TIME = 30
 
 
+def parse_chunk_mib(value: Any) -> int | None:
+    """Parse chunk_mib setting ('auto' or None -> None; integer 1..2048 -> int)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError("chunk_mib 必须为 'auto' 或 1..2048 的整数")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() == "auto":
+            return None
+        try:
+            num = int(stripped)
+        except ValueError as exc:
+            raise ConfigError(f"无效的 chunk_mib 值: {value}（需为 'auto' 或 1..2048 整数）") from exc
+    elif isinstance(value, int):
+        num = value
+    else:
+        raise ConfigError(f"无效的 chunk_mib 值: {value}（需为 'auto' 或 1..2048 整数）")
+
+    if not 1 <= num <= 2048:
+        raise ConfigError("chunk_mib 整数范围必须为 1..2048")
+    return num
+
+
 def load_json_config(path: Path | None) -> dict[str, Any]:
     """Load optional JSON configuration file."""
     if path is None:

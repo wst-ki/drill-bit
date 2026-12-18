@@ -10,6 +10,7 @@ from ..client import (
     HttpClient,
     fetch_http_range_part,
     probe_http_range,
+    resolve_chunk_mib,
     run_chunked_download,
 )
 from ..source import SourceTarget, validate_base_origin
@@ -62,7 +63,7 @@ class CfProxyRelay(RelayAdapter):
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:
@@ -83,6 +84,7 @@ class CfProxyRelay(RelayAdapter):
                 headers=headers,
             )
 
+        eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
         identity = {"relay": self.name, "worker": self.base, "url": target.source, "size": size}
         return run_chunked_download(
             output=output,
@@ -98,7 +100,8 @@ class CfProxyRelay(RelayAdapter):
                 target=part_path,
                 headers=headers,
             ),
-            chunk_mib=chunk_mib,
+            chunk_mib=eff_chunk_mib,
+            chunk_mode=chunk_mode,
             concurrency=concurrency,
             retries=retries,
             expected_sha256=target.expected_sha256,

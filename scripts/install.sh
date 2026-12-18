@@ -58,8 +58,14 @@ case "${OS}:${ARCH}" in
   Linux:x86_64|Linux:amd64)
     TARGET="x86_64-unknown-linux-gnu"
     ;;
+  Linux:aarch64|Linux:arm64)
+    TARGET="aarch64-unknown-linux-gnu"
+    ;;
   Darwin:arm64|Darwin:aarch64)
     TARGET="aarch64-apple-darwin"
+    ;;
+  Darwin:x86_64)
+    TARGET="x86_64-apple-darwin"
     ;;
   *)
     echo "Unsupported prebuilt platform: ${OS} (${ARCH})." >&2

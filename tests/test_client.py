@@ -10,7 +10,14 @@ import time
 import unittest
 from pathlib import Path
 
-from drill_bit.client import DownloadError, HttpClient, run_chunked_download
+from drill_bit.client import (
+    DownloadError,
+    HttpClient,
+    choose_adaptive_chunk_mib,
+    resolve_chunk_mib,
+    run_chunked_download,
+)
+from drill_bit.config import ConfigError, parse_chunk_mib
 from drill_bit.relays.direct import DirectRelay
 from drill_bit.source import SourceTarget
 
@@ -192,6 +199,77 @@ class ClientEngineTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_adaptive_chunk_sizing_and_config_parsing(self):
+        mib = 1024 * 1024
+        self.assertEqual(choose_adaptive_chunk_mib(2 * mib, 4), 8)
+        self.assertEqual(choose_adaptive_chunk_mib(8 * mib, 4), 8)
+        self.assertEqual(choose_adaptive_chunk_mib(10 * mib, 4), 4)
+        self.assertEqual(choose_adaptive_chunk_mib(20 * mib, 4), 8)
+        self.assertEqual(choose_adaptive_chunk_mib(152 * mib, 4), 32)
+        self.assertEqual(choose_adaptive_chunk_mib(512 * mib, 4), 128)
+        self.assertEqual(choose_adaptive_chunk_mib(500 * mib, 8), 32)
+        self.assertEqual(choose_adaptive_chunk_mib(2048 * mib, 8), 128)
+
+        self.assertIsNone(parse_chunk_mib(None))
+        self.assertIsNone(parse_chunk_mib("auto"))
+        self.assertIsNone(parse_chunk_mib("AUTO"))
+        self.assertEqual(parse_chunk_mib(64), 64)
+        self.assertEqual(parse_chunk_mib("32"), 32)
+        with self.assertRaises(ConfigError):
+            parse_chunk_mib(0)
+        with self.assertRaises(ConfigError):
+            parse_chunk_mib(True)
+        with self.assertRaises(ConfigError):
+            parse_chunk_mib("invalid")
+
+    def test_auto_chunk_resumes_existing_fixed_checkpoint(self):
+        payload = b"A" * (1024 * 1024) + b"B" * (1024 * 1024) + b"C" * (512 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        calls: list[int] = []
+
+        def flaky_fetch(idx, start, end, count, target):
+            calls.append(idx)
+            if idx == 2 and calls.count(2) == 1:
+                raise DownloadError("interrupt at part 2")
+            target.write_bytes(payload[start : end + 1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "legacy_fixed.tif"
+            identity = {"relay": "direct", "url": "https://example.org/legacy_fixed.tif", "size": len(payload)}
+            with self.assertRaises(DownloadError):
+                run_chunked_download(
+                    output=out,
+                    total_size=len(payload),
+                    identity=identity,
+                    fetch_part=flaky_fetch,
+                    chunk_mib=1,
+                    chunk_mode="fixed",
+                    concurrency=1,
+                    retries=0,
+                )
+
+            eff_chunk_mib, mode = resolve_chunk_mib(out, len(payload), 4, None)
+            self.assertEqual(eff_chunk_mib, 1)
+            self.assertEqual(mode, "auto")
+
+            report = run_chunked_download(
+                output=out,
+                total_size=len(payload),
+                identity=identity,
+                fetch_part=flaky_fetch,
+                chunk_mib=eff_chunk_mib,
+                chunk_mode=mode,
+                concurrency=1,
+                retries=0,
+                expected_sha256=expected_sha,
+            )
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(report["chunk_mib"], 1)
+            self.assertEqual(report["chunk_mode"], "auto")
+            self.assertEqual(report["resumed_bytes"], 2 * 1024 * 1024)
+            self.assertEqual(calls.count(0), 1)
+            self.assertEqual(calls.count(1), 1)
 
 
 if __name__ == "__main__":

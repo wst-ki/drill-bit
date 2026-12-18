@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -5,11 +6,14 @@ use serde_json::json;
 
 use crate::client::{sha256_file, HttpClient};
 use crate::config::{
-    expand_tilde, load_json_config, read_secret, AppConfig, DEFAULT_CHUNK_MIB,
+    expand_tilde, load_json_config, read_secret, AppConfig, ChunkSizeSetting,
     DEFAULT_CONCURRENCY, DEFAULT_LOW_SPEED_LIMIT, DEFAULT_LOW_SPEED_TIME,
     DEFAULT_MAX_R2_INFLIGHT_GIB, DEFAULT_RETRIES, DEFAULT_TIMEOUT_SECONDS,
 };
-use crate::edge::{load_edge_candidates, probe_edge_candidates, select_best_edge_ip};
+use crate::doctor::{format_doctor_report, run_doctor, DoctorOptions, DEFAULT_DOCTOR_TARGET};
+use crate::edge::{
+    load_edge_candidates, probe_edge_candidates_with_speed, select_best_edge_ip_with_speed,
+};
 use crate::error::{DrillError, Result};
 use crate::relays::cf_proxy::CfProxyRelay;
 use crate::relays::cf_r2::CfR2Relay;
@@ -70,6 +74,10 @@ pub struct CommonHttpArgs {
     pub edge_race: bool,
     #[arg(long)]
     pub edge_candidates_file: Option<PathBuf>,
+    #[arg(long, default_value_t = 1024 * 1024)]
+    pub edge_speed_bytes: u64,
+    #[arg(long, default_value_t = 3)]
+    pub edge_speed_top: usize,
     #[arg(long)]
     pub ca_file: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS)]
@@ -167,7 +175,7 @@ pub enum Commands {
         #[arg(long)]
         out_dir: Option<PathBuf>,
         #[arg(long)]
-        chunk_mib: Option<usize>,
+        chunk_mib: Option<ChunkSizeSetting>,
         #[arg(long)]
         concurrency: Option<usize>,
         #[arg(long)]
@@ -221,12 +229,59 @@ pub enum Commands {
         candidate: Vec<String>,
         #[arg(long)]
         candidates_file: Option<PathBuf>,
+        #[arg(long)]
+        cf_token_file: Option<PathBuf>,
+        #[arg(long)]
+        cf_token_stdin: bool,
+        #[arg(long, default_value = "DRILL_CF_TOKEN")]
+        cf_token_env: String,
+        #[arg(long, default_value = "/probe")]
+        speed_path: String,
+        #[arg(long, default_value_t = 1024 * 1024)]
+        speed_bytes: u64,
+        #[arg(long, default_value_t = 3)]
+        speed_top: usize,
         #[arg(long, default_value_t = 5)]
         timeout: u64,
         #[arg(long)]
         ca_file: Option<PathBuf>,
         #[arg(long)]
         allow_http: bool,
+    },
+    /// 一键体检本地环境、直连可达性、Worker 鉴权与推荐路线
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        worker_url: Option<String>,
+        #[arg(long)]
+        cf_token_file: Option<PathBuf>,
+        #[arg(long)]
+        cf_token_stdin: bool,
+        #[arg(long, default_value = "DRILL_CF_TOKEN")]
+        cf_token_env: String,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, default_value = DEFAULT_DOCTOR_TARGET)]
+        target: String,
+        #[arg(long)]
+        skip_direct: bool,
+        #[arg(long = "candidate")]
+        candidate: Vec<String>,
+        #[arg(long)]
+        candidates_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 1024 * 1024)]
+        speed_bytes: u64,
+        #[arg(long, default_value_t = 3)]
+        speed_top: usize,
+        #[arg(long, default_value_t = 6)]
+        timeout: u64,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        #[arg(long)]
+        allow_http: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -238,10 +293,28 @@ fn effective_relay_name(args: &CommonHttpArgs, cfg: &AppConfig) -> String {
         .unwrap_or_else(|| "cf-proxy".to_string())
 }
 
+fn resolve_cf_token(
+    args: &CommonHttpArgs,
+    cfg: &AppConfig,
+    relay_name: &str,
+    required: bool,
+) -> Result<Option<String>> {
+    let rcfg = cfg.relays.get(relay_name).cloned().unwrap_or_default();
+    let token_env = rcfg.token_env.unwrap_or_else(|| args.cf_token_env.clone());
+    read_secret(
+        args.cf_token_file.as_deref(),
+        args.cf_token_stdin,
+        Some(&token_env),
+        required,
+        "CF Worker TRANSIT_TOKEN",
+    )
+}
+
 async fn make_http_clients(
     args: &CommonHttpArgs,
     cfg: &AppConfig,
     relay_name: &str,
+    cf_token: Option<&str>,
 ) -> Result<(HttpClient, HttpClient)> {
     let rcfg = cfg.relays.get(relay_name).cloned().unwrap_or_default();
     let mut resolve_ip = args.resolve_ip.clone().or(rcfg.resolve_ip.clone());
@@ -265,7 +338,15 @@ async fn make_http_clients(
             _ => (None, "/health"),
         };
         if let Some(url) = race_url {
-            let (best_ip, _) = select_best_edge_ip(
+            let use_speed = matches!(relay_name, "cf-proxy" | "cf-r2")
+                && cf_token.is_some()
+                && args.edge_speed_bytes > 0
+                && args.edge_speed_top > 0;
+            let mut speed_hdrs = HashMap::new();
+            if let Some(tok) = cf_token {
+                speed_hdrs.insert("Authorization".to_string(), format!("Bearer {tok}"));
+            }
+            let (best_ip, ranked) = select_best_edge_ip_with_speed(
                 &url,
                 &[],
                 args.edge_candidates_file.as_deref(),
@@ -273,9 +354,30 @@ async fn make_http_clients(
                 args.timeout.min(6),
                 args.ca_file.as_deref(),
                 args.allow_http,
+                if use_speed { Some("/probe") } else { None },
+                if use_speed { Some(&speed_hdrs) } else { None },
+                if use_speed { args.edge_speed_bytes } else { 0 },
+                if use_speed { args.edge_speed_top } else { 0 },
+                6,
             )
             .await?;
-            println!("edge-race 选中入口 IP: {best_ip}");
+            let winner = ranked.iter().find(|r| r.ip == best_ip);
+            match winner {
+                Some(w) if w.throughput_mibps.is_some() => {
+                    println!(
+                        "edge-race 选中入口 IP: {best_ip} (微测速 {:.2} MiB/s, RTT {} ms)",
+                        w.throughput_mibps.unwrap(),
+                        w.latency_ms.unwrap_or(0.0)
+                    );
+                }
+                Some(w) if w.latency_ms.is_some() => {
+                    println!(
+                        "edge-race 选中入口 IP: {best_ip} (RTT {} ms)",
+                        w.latency_ms.unwrap()
+                    );
+                }
+                _ => println!("edge-race 选中入口 IP: {best_ip}"),
+            }
             resolve_ip = Some(best_ip);
         }
     }
@@ -316,6 +418,7 @@ async fn build_relay(
     relay_name: &str,
     http_follow: HttpClient,
     http_no_redirect: HttpClient,
+    cf_token: Option<&str>,
 ) -> Result<RelayKind> {
     let rcfg = cfg.relays.get(relay_name).cloned().unwrap_or_default();
     match relay_name {
@@ -331,15 +434,10 @@ async fn build_relay(
                         "{relay_name} 需要 --worker-url 或环境变量 DRILL_CF_WORKER_URL"
                     ))
                 })?;
-            let token_env = rcfg.token_env.unwrap_or_else(|| args.cf_token_env.clone());
-            let token = read_secret(
-                args.cf_token_file.as_deref(),
-                args.cf_token_stdin,
-                Some(&token_env),
-                true,
-                "CF Worker TRANSIT_TOKEN",
-            )?
-            .expect("required");
+            let token = match cf_token {
+                Some(t) => t.to_string(),
+                None => resolve_cf_token(args, cfg, relay_name, true)?.expect("required"),
+            };
             if relay_name == "cf-proxy" {
                 Ok(RelayKind::CfProxy(CfProxyRelay::new(
                     http_follow,
@@ -449,9 +547,22 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Commands::Probe { http, source } => {
             let cfg = load_json_config(http.config.as_deref())?;
             let relay_name = effective_relay_name(&http, &cfg);
+            let cf_token = if matches!(relay_name.as_str(), "cf-proxy" | "cf-r2") {
+                resolve_cf_token(&http, &cfg, &relay_name, true)?
+            } else {
+                None
+            };
             let (http_follow, http_no_redir) =
-                make_http_clients(&http, &cfg, &relay_name).await?;
-            let relay = build_relay(&http, &cfg, &relay_name, http_follow, http_no_redir).await?;
+                make_http_clients(&http, &cfg, &relay_name, cf_token.as_deref()).await?;
+            let relay = build_relay(
+                &http,
+                &cfg,
+                &relay_name,
+                http_follow,
+                http_no_redir,
+                cf_token.as_deref(),
+            )
+            .await?;
             let headers = build_upstream_headers(
                 source.upstream_bearer_file.as_deref(),
                 source.upstream_bearer_env.as_deref(),
@@ -519,10 +630,23 @@ pub async fn run(cli: Cli) -> Result<i32> {
         } => {
             let cfg = load_json_config(http.config.as_deref())?;
             let relay_name = effective_relay_name(&http, &cfg);
+            let cf_token = if matches!(relay_name.as_str(), "cf-proxy" | "cf-r2") {
+                resolve_cf_token(&http, &cfg, &relay_name, true)?
+            } else {
+                None
+            };
             let (http_follow, http_no_redir) =
-                make_http_clients(&http, &cfg, &relay_name).await?;
-            let relay = build_relay(&http, &cfg, &relay_name, http_follow, http_no_redir).await?;
-            let chunk_mib = chunk_mib.or(cfg.chunk_mib).unwrap_or(DEFAULT_CHUNK_MIB);
+                make_http_clients(&http, &cfg, &relay_name, cf_token.as_deref()).await?;
+            let relay = build_relay(
+                &http,
+                &cfg,
+                &relay_name,
+                http_follow,
+                http_no_redir,
+                cf_token.as_deref(),
+            )
+            .await?;
+            let chunk_mib = chunk_mib.or(cfg.chunk_mib).and_then(ChunkSizeSetting::as_option);
             let concurrency = concurrency.or(cfg.concurrency).unwrap_or(DEFAULT_CONCURRENCY);
             let retries = retries.or(cfg.retries).unwrap_or(DEFAULT_RETRIES);
 
@@ -593,8 +717,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
             let cfg = load_json_config(http.config.as_deref())?;
             http.relay = Some(RelayChoice::OpenList);
             let (http_follow, http_no_redir) =
-                make_http_clients(&http, &cfg, "openlist").await?;
-            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir).await?;
+                make_http_clients(&http, &cfg, "openlist", None).await?;
+            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
             let RelayKind::OpenList(ol) = relay else {
                 unreachable!();
             };
@@ -611,8 +735,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
             let cfg = load_json_config(http.config.as_deref())?;
             http.relay = Some(RelayChoice::OpenList);
             let (http_follow, http_no_redir) =
-                make_http_clients(&http, &cfg, "openlist").await?;
-            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir).await?;
+                make_http_clients(&http, &cfg, "openlist", None).await?;
+            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
             let RelayKind::OpenList(ol) = relay else {
                 unreachable!();
             };
@@ -678,6 +802,12 @@ pub async fn run(cli: Cli) -> Result<i32> {
             probe_path,
             candidate,
             candidates_file,
+            cf_token_file,
+            cf_token_stdin,
+            cf_token_env,
+            speed_path,
+            speed_bytes,
+            speed_top,
             timeout,
             ca_file,
             allow_http,
@@ -692,28 +822,119 @@ pub async fn run(cli: Cli) -> Result<i32> {
                         "edge-check 需要 --base-url 或环境变量 DRILL_CF_WORKER_URL".to_string(),
                     )
                 })?;
+            let token_env = rcfg.token_env.unwrap_or(cf_token_env);
+            let cf_token = read_secret(
+                cf_token_file.as_deref(),
+                cf_token_stdin,
+                Some(&token_env),
+                false,
+                "CF Worker TRANSIT_TOKEN",
+            )?;
             let ips = load_edge_candidates(&candidate, candidates_file.as_deref())?;
-            let ranked = probe_edge_candidates(
+            let use_speed = cf_token.is_some() && speed_bytes > 0 && speed_top > 0;
+            let mut speed_hdrs = HashMap::new();
+            if let Some(tok) = &cf_token {
+                speed_hdrs.insert("Authorization".to_string(), format!("Bearer {tok}"));
+            }
+            let ranked = probe_edge_candidates_with_speed(
                 &url,
                 ips,
                 &probe_path,
                 timeout,
                 ca_file.as_deref(),
                 allow_http,
+                if use_speed { Some(speed_path.as_str()) } else { None },
+                if use_speed { Some(&speed_hdrs) } else { None },
+                if use_speed { speed_bytes } else { 0 },
+                if use_speed { speed_top } else { 0 },
+                timeout.max(6),
             )
             .await?;
-            let best = ranked.iter().find(|r| r.ok).map(|r| r.ip.clone());
+            let best_item = ranked.iter().find(|r| r.ok);
+            let best = best_item.map(|r| r.ip.clone());
+            let selection_mode = if best_item.and_then(|r| r.throughput_mibps).is_some() {
+                "throughput"
+            } else {
+                "latency"
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "base_url": url,
                     "probe_path": probe_path,
+                    "selection_mode": selection_mode,
                     "recommended_ip": best,
                     "results": ranked,
                 }))
                 .unwrap()
             );
             Ok(if best.is_some() { 0 } else { 1 })
+        }
+        Commands::Doctor {
+            config,
+            worker_url,
+            cf_token_file,
+            cf_token_stdin,
+            cf_token_env,
+            base_url,
+            target,
+            skip_direct,
+            candidate,
+            candidates_file,
+            speed_bytes,
+            speed_top,
+            timeout,
+            ca_file,
+            allow_http,
+            json: json_mode,
+        } => {
+            let cfg = load_json_config(config.as_deref())?;
+            let cf_proxy_cfg = cfg.relays.get("cf-proxy").cloned().unwrap_or_default();
+            let cf_r2_cfg = cfg.relays.get("cf-r2").cloned().unwrap_or_default();
+            let ol_cfg = cfg.relays.get("openlist").cloned().unwrap_or_default();
+
+            let eff_worker_url = worker_url
+                .or_else(|| std::env::var("DRILL_CF_WORKER_URL").ok())
+                .or(cf_proxy_cfg.worker_url)
+                .or(cf_r2_cfg.worker_url);
+            let eff_openlist_url = base_url
+                .or_else(|| std::env::var("DRILL_OPENLIST_URL").ok())
+                .or(ol_cfg.base_url);
+            let token_env = cf_proxy_cfg
+                .token_env
+                .or(cf_r2_cfg.token_env)
+                .unwrap_or(cf_token_env);
+            let cf_token = read_secret(
+                cf_token_file.as_deref(),
+                cf_token_stdin,
+                Some(&token_env),
+                false,
+                "CF Worker TRANSIT_TOKEN",
+            )?;
+
+            let (report, exit_code) = run_doctor(DoctorOptions {
+                worker_url: eff_worker_url.as_deref(),
+                cf_token: cf_token.as_deref(),
+                cf_token_env: &token_env,
+                openlist_url: eff_openlist_url.as_deref(),
+                target: &target,
+                skip_direct,
+                candidates: &candidate,
+                candidates_file: candidates_file.as_deref(),
+                speed_bytes,
+                speed_top_k: speed_top,
+                timeout,
+                ca_file: ca_file.as_deref(),
+                allow_http,
+            })
+            .await?;
+
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("{}", format_doctor_report(&report));
+            }
+            Ok(exit_code)
         }
     }
 }

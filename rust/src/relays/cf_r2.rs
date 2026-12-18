@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 
-use crate::client::{run_chunked_download, CleanupFn, DownloadReport, HttpClient, PartFetchFn};
+use crate::client::{
+    resolve_chunk_mib, run_chunked_download, CleanupFn, DownloadReport, HttpClient, PartFetchFn,
+};
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
 use crate::source::{validate_base_origin, SourceTarget, TargetKind};
@@ -128,14 +130,15 @@ impl CfR2Relay {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
         if target.kind != TargetKind::Http {
             return Err(DrillError::Download("cf-r2 仅支持 HTTP(S) URL".to_string()));
         }
-        let plan = self.create_plan(target, chunk_mib).await?;
+        let initial_chunk_mib = chunk_mib.unwrap_or(128);
+        let mut plan = self.create_plan(target, initial_chunk_mib).await?;
         if let Some(exp) = target.expected_size {
             if exp != plan.size {
                 return Err(DrillError::Download(format!(
@@ -151,15 +154,26 @@ impl CfR2Relay {
             ));
         }
 
-        let max_inflight_parts =
-            ((self.max_inflight_gib * 1024.0) / (chunk_mib as f64)).floor().max(1.0) as usize;
+        let (mut eff_chunk_mib, chunk_mode) =
+            resolve_chunk_mib(output, plan.size, concurrency, chunk_mib);
+        if chunk_mib.is_none() {
+            let max_r2_chunk_mib = (self.max_inflight_gib * 1024.0).floor().max(1.0) as usize;
+            eff_chunk_mib = eff_chunk_mib.min(max_r2_chunk_mib);
+        }
+        if eff_chunk_mib != initial_chunk_mib {
+            plan = self.create_plan(target, eff_chunk_mib).await?;
+        }
+
+        let max_inflight_parts = ((self.max_inflight_gib * 1024.0) / (eff_chunk_mib as f64))
+            .floor()
+            .max(1.0) as usize;
         let r2_slots = Arc::new(Semaphore::new(max_inflight_parts));
         let identity = json!({
             "relay": "cf-r2",
             "worker": self.base,
             "url": target.source,
             "size": plan.size,
-            "chunk_mib": chunk_mib,
+            "chunk_mib": eff_chunk_mib,
         });
 
         let http = self.http.clone();
@@ -292,7 +306,8 @@ impl CfR2Relay {
             plan.size,
             identity,
             fetch_part,
-            chunk_mib,
+            eff_chunk_mib,
+            chunk_mode,
             concurrency,
             retries,
             None,

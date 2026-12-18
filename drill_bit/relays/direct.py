@@ -12,6 +12,7 @@ from ..client import (
     HttpClient,
     fetch_http_range_part,
     probe_http_range,
+    resolve_chunk_mib,
     run_chunked_download,
 )
 from ..source import SourceTarget
@@ -68,6 +69,7 @@ def download_single_stream(
         "seconds_this_run": round(elapsed, 3),
         "concurrency": 1,
         "chunk_mib": None,
+        "chunk_mode": "single-stream",
         "new_completed_bytes": actual_size,
         "resumed_bytes": 0,
         "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
@@ -93,7 +95,7 @@ class DirectRelay(RelayAdapter):
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:
@@ -112,6 +114,7 @@ class DirectRelay(RelayAdapter):
                 headers=target.headers,
             )
 
+        eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
         identity = {"relay": self.name, "url": target.source, "size": size}
         return run_chunked_download(
             output=output,
@@ -127,7 +130,8 @@ class DirectRelay(RelayAdapter):
                 target=part_path,
                 headers=target.headers,
             ),
-            chunk_mib=chunk_mib,
+            chunk_mib=eff_chunk_mib,
+            chunk_mode=chunk_mode,
             concurrency=concurrency,
             retries=retries,
             expected_sha256=target.expected_sha256,

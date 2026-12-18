@@ -6,8 +6,8 @@ use serde_json::json;
 use url::form_urlencoded;
 
 use crate::client::{
-    fetch_http_range_part, probe_http_range, run_chunked_download, DownloadReport, HttpClient,
-    PartFetchFn,
+    fetch_http_range_part, probe_http_range, resolve_chunk_mib, run_chunked_download,
+    DownloadReport, HttpClient, PartFetchFn,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::direct::download_single_stream;
@@ -69,7 +69,7 @@ impl CfProxyRelay {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
@@ -98,6 +98,7 @@ impl CfProxyRelay {
             .await;
         }
 
+        let (eff_chunk_mib, chunk_mode) = resolve_chunk_mib(output, size, concurrency, chunk_mib);
         let identity = json!({
             "relay": "cf-proxy",
             "worker": self.base,
@@ -129,7 +130,8 @@ impl CfProxyRelay {
             size,
             identity,
             fetch_part,
-            chunk_mib,
+            eff_chunk_mib,
+            chunk_mode,
             concurrency,
             retries,
             None,

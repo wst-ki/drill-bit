@@ -405,6 +405,96 @@ struct CheckpointState {
     completed: HashMap<String, PartRecord>,
 }
 
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        match std::fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(_) if dst.exists() => {
+                let _ = std::fs::remove_file(dst);
+                std::fs::rename(src, dst)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+pub fn choose_adaptive_chunk_mib(total_size: u64, concurrency: usize) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    if total_size <= 8 * MIB {
+        return 8;
+    }
+    let slots = concurrency.clamp(1, 16) as u64;
+    for tier in [128u64, 64, 32, 16, 8, 4] {
+        if total_size >= tier * slots * MIB {
+            return if total_size >= 16 * MIB {
+                tier.max(8) as usize
+            } else {
+                tier as usize
+            };
+        }
+    }
+    4
+}
+
+pub fn detect_existing_checkpoint_chunk_mib(output: &Path, total_size: u64) -> Option<usize> {
+    let dest = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(output)
+    };
+    let dest_name = dest.file_name()?.to_str()?;
+    let parent = dest.parent()?;
+    let folder = parent.join(format!(".{dest_name}.drill-parts"));
+    if let Ok(meta) = std::fs::symlink_metadata(&folder) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let manifest_path = folder.join("state.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let text = std::fs::read_to_string(&manifest_path).ok()?;
+    let st: CheckpointState = serde_json::from_str(&text).ok()?;
+    if st.version != 1 || st.size != total_size {
+        return None;
+    }
+    const MIB: u64 = 1024 * 1024;
+    if st.chunk_bytes > 0 && st.chunk_bytes % MIB == 0 {
+        let chunk_mib = (st.chunk_bytes / MIB) as usize;
+        if (1..=2048).contains(&chunk_mib) {
+            return Some(chunk_mib);
+        }
+    }
+    None
+}
+
+pub fn resolve_chunk_mib(
+    output: &Path,
+    total_size: u64,
+    concurrency: usize,
+    requested_chunk_mib: Option<usize>,
+) -> (usize, &'static str) {
+    if let Some(fixed) = requested_chunk_mib {
+        return (fixed, "fixed");
+    }
+    if let Some(existing) = detect_existing_checkpoint_chunk_mib(output, total_size) {
+        return (existing, "auto");
+    }
+    (choose_adaptive_chunk_mib(total_size, concurrency), "auto")
+}
+
 fn save_state_atomic(path: &Path, state: &CheckpointState) -> Result<()> {
     let tmp = path.with_extension("tmp");
     if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
@@ -420,7 +510,7 @@ fn save_state_atomic(path: &Path, state: &CheckpointState) -> Result<()> {
     let body = serde_json::to_string_pretty(state)
         .map_err(|e| DrillError::Download(format!("checkpoint 序列化失败: {e}")))?;
     std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)?;
+    replace_file(&tmp, path)?;
     Ok(())
 }
 
@@ -444,6 +534,7 @@ pub struct DownloadReport {
     pub seconds_this_run: f64,
     pub concurrency: usize,
     pub chunk_mib: usize,
+    pub chunk_mode: String,
     pub new_completed_bytes: u64,
     pub resumed_bytes: u64,
     #[serde(rename = "download_MBps")]
@@ -484,6 +575,7 @@ pub async fn run_chunked_download(
     identity: serde_json::Value,
     fetch_part: PartFetchFn,
     chunk_mib: usize,
+    chunk_mode: &str,
     concurrency: usize,
     retries: usize,
     recheck_source: Option<RecheckFn>,
@@ -669,7 +761,7 @@ pub async fn run_chunked_download(
             let part_sha = tokio::task::spawn_blocking(move || sha256_file(&sha_path))
                 .await
                 .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
-            std::fs::rename(&pending_path, &final_path)?;
+            replace_file(&pending_path, &final_path)?;
 
             let (done_parts, done_bytes) = {
                 let mut guard = state.lock().await;
@@ -850,6 +942,7 @@ pub async fn run_chunked_download(
         seconds_this_run: round3(finished.duration_since(op_started).as_secs_f64()),
         concurrency,
         chunk_mib,
+        chunk_mode: chunk_mode.to_string(),
         new_completed_bytes: new_bytes,
         resumed_bytes: total_size.saturating_sub(new_bytes),
         download_mbps: mbps,

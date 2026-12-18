@@ -5,8 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use drill_bit::client::{run_chunked_download, HttpClient, PartFetchFn};
-use drill_bit::edge::{probe_edge_candidates, select_best_edge_ip};
+use drill_bit::client::{
+    choose_adaptive_chunk_mib, resolve_chunk_mib, run_chunked_download, HttpClient, PartFetchFn,
+};
+use drill_bit::config::ChunkSizeSetting;
+use drill_bit::doctor::{run_doctor, DoctorOptions};
+use drill_bit::edge::{
+    probe_edge_candidates, probe_edge_candidates_with_speed, select_best_edge_ip,
+};
 use drill_bit::error::DrillError;
 use drill_bit::relays::cf_proxy::CfProxyRelay;
 use drill_bit::relays::cf_r2::CfR2Relay;
@@ -156,7 +162,7 @@ async fn test_direct_chunked_and_non_range() {
                 headers: HashMap::new(),
             },
             &out1,
-            1,
+            Some(1),
             3,
             1,
         )
@@ -176,7 +182,7 @@ async fn test_direct_chunked_and_non_range() {
                 headers: HashMap::new(),
             },
             &out2,
-            1,
+            Some(1),
             2,
             1,
         )
@@ -253,6 +259,7 @@ async fn test_resume_from_checkpoint() {
         identity.clone(),
         fetch.clone(),
         1,
+        "fixed",
         1,
         0,
         None,
@@ -268,6 +275,7 @@ async fn test_resume_from_checkpoint() {
         identity,
         fetch,
         1,
+        "fixed",
         1,
         0,
         None,
@@ -413,7 +421,7 @@ async fn test_cf_r2_sliding_window_and_cf_proxy_and_openlist() {
                 headers: HashMap::new(),
             },
             &out_r2,
-            1,
+            Some(1),
             4,
             1,
         )
@@ -438,7 +446,7 @@ async fn test_cf_r2_sliding_window_and_cf_proxy_and_openlist() {
                 headers: HashMap::new(),
             },
             &out_proxy,
-            1,
+            Some(1),
             2,
             1,
         )
@@ -519,7 +527,7 @@ async fn test_cf_r2_sliding_window_and_cf_proxy_and_openlist() {
                 headers: HashMap::new(),
             },
             &out_ol,
-            1,
+            Some(1),
             2,
             1,
         )
@@ -568,4 +576,233 @@ async fn test_edge_rejects_403_and_selects_200() {
     .unwrap();
     assert_eq!(best, "127.0.0.1");
     assert!(ranked[0].ok);
+}
+
+#[tokio::test]
+async fn test_adaptive_chunk_sizing_and_resume() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(choose_adaptive_chunk_mib(2 * MIB, 4), 8);
+    assert_eq!(choose_adaptive_chunk_mib(8 * MIB, 4), 8);
+    assert_eq!(choose_adaptive_chunk_mib(10 * MIB, 4), 4);
+    assert_eq!(choose_adaptive_chunk_mib(20 * MIB, 4), 8);
+    assert_eq!(choose_adaptive_chunk_mib(152 * MIB, 4), 32);
+    assert_eq!(choose_adaptive_chunk_mib(512 * MIB, 4), 128);
+    assert_eq!(choose_adaptive_chunk_mib(500 * MIB, 8), 32);
+    assert_eq!(choose_adaptive_chunk_mib(2048 * MIB, 8), 128);
+
+    assert_eq!("auto".parse::<ChunkSizeSetting>().unwrap(), ChunkSizeSetting::Auto);
+    assert_eq!("64".parse::<ChunkSizeSetting>().unwrap(), ChunkSizeSetting::Fixed(64));
+
+    let payload = [vec![b'X'; 1024 * 1024], vec![b'Y'; 1024 * 1024], vec![b'Z'; 512 * 1024]].concat();
+    let expected_sha = sha256_hex(&payload);
+    let payload_arc = Arc::new(payload);
+    let calls: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-autoresume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = tmp.join("auto_resume.tif");
+    let identity = json!({"url": "https://example.org/auto_resume.tif", "size": payload_arc.len()});
+
+    let p1 = payload_arc.clone();
+    let c1 = calls.clone();
+    let fetch: PartFetchFn = Arc::new(move |idx, start, end, _count, target| {
+        let p = p1.clone();
+        let c = c1.clone();
+        Box::pin(async move {
+            let cnt = {
+                let mut g = c.lock().unwrap();
+                g.push(idx);
+                g.iter().filter(|&&x| x == 2).count()
+            };
+            if idx == 2 && cnt == 1 {
+                return Err(DrillError::Download("break part 2".to_string()));
+            }
+            std::fs::write(&target, &p[start as usize..=end as usize])?;
+            Ok(())
+        })
+    });
+
+    let first = run_chunked_download(
+        &out,
+        payload_arc.len() as u64,
+        identity.clone(),
+        fetch.clone(),
+        1,
+        "fixed",
+        1,
+        0,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(first.is_err());
+
+    let (eff_chunk, mode) = resolve_chunk_mib(&out, payload_arc.len() as u64, 4, None);
+    assert_eq!(eff_chunk, 1);
+    assert_eq!(mode, "auto");
+
+    let second = run_chunked_download(
+        &out,
+        payload_arc.len() as u64,
+        identity,
+        fetch,
+        eff_chunk,
+        mode,
+        1,
+        0,
+        None,
+        Some(&expected_sha),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.sha256, expected_sha);
+    assert_eq!(second.chunk_mib, 1);
+    assert_eq!(second.chunk_mode, "auto");
+    assert_eq!(second.resumed_bytes, 2 * 1024 * 1024);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_edge_throughput_probe_and_404_fallback() {
+    let base_ok = spawn_http_server(|_m, path, headers, _b, stream| {
+        if path.starts_with("/health") {
+            write_http_resp(stream, 200, "OK", &[], b"{\"ok\":true,\"probe_endpoint\":\"/probe\"}");
+            return;
+        }
+        if path.starts_with("/probe") {
+            if headers.get("authorization").map(String::as_str) != Some("Bearer tok-probe") {
+                write_http_resp(stream, 401, "Unauthorized", &[], b"{}");
+                return;
+            }
+            let data = vec![b'D'; 128 * 1024];
+            write_http_resp(stream, 200, "OK", &[], &data);
+            return;
+        }
+        write_http_resp(stream, 404, "Not Found", &[], b"{}");
+    });
+    let port_ok: u16 = base_ok.rsplit(':').next().unwrap().parse().unwrap();
+    let url_ok = format!("http://localhost:{port_ok}");
+
+    let mut hdrs = HashMap::new();
+    hdrs.insert("Authorization".to_string(), "Bearer tok-probe".to_string());
+    let ranked = probe_edge_candidates_with_speed(
+        &url_ok,
+        vec!["127.0.0.1".to_string()],
+        "/health",
+        2,
+        None,
+        true,
+        Some("/probe"),
+        Some(&hdrs),
+        128 * 1024,
+        3,
+        4,
+    )
+    .await
+    .unwrap();
+    assert!(ranked[0].ok);
+    assert!(ranked[0].throughput_mibps.unwrap_or(0.0) > 0.0);
+    assert_eq!(ranked[0].speed_bytes, Some(128 * 1024));
+
+    let base_404 = spawn_http_server(|_m, path, _h, _b, stream| {
+        if path == "/health" {
+            write_http_resp(stream, 200, "OK", &[], b"{\"ok\":true}");
+        } else {
+            write_http_resp(stream, 404, "Not Found", &[], b"{}");
+        }
+    });
+    let port_404: u16 = base_404.rsplit(':').next().unwrap().parse().unwrap();
+    let url_404 = format!("http://localhost:{port_404}");
+    let ranked_404 = probe_edge_candidates_with_speed(
+        &url_404,
+        vec!["127.0.0.1".to_string()],
+        "/health",
+        2,
+        None,
+        true,
+        Some("/probe"),
+        Some(&hdrs),
+        128 * 1024,
+        3,
+        4,
+    )
+    .await
+    .unwrap();
+    assert!(ranked_404[0].ok);
+    assert!(ranked_404[0].throughput_mibps.is_none());
+}
+
+#[tokio::test]
+async fn test_doctor_offline_worker_and_auth() {
+    let base = spawn_http_server(|_m, path, headers, _b, stream| {
+        if path == "/health" {
+            write_http_resp(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                b"{\"ok\":true,\"r2_enabled\":false,\"probe_endpoint\":\"/probe\"}",
+            );
+            return;
+        }
+        if path.starts_with("/probe") {
+            if headers.get("authorization").map(String::as_str) != Some("Bearer doc-secret") {
+                write_http_resp(stream, 401, "Unauthorized", &[], b"{}");
+                return;
+            }
+            write_http_resp(stream, 200, "OK", &[], &vec![b'D'; 65536]);
+            return;
+        }
+        write_http_resp(stream, 404, "Not Found", &[], b"{}");
+    });
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let url = format!("http://localhost:{port}");
+    let candidates = vec!["127.0.0.1".to_string()];
+
+    let (rep_ok, code_ok) = run_doctor(DoctorOptions {
+        worker_url: Some(&url),
+        cf_token: Some("doc-secret"),
+        cf_token_env: "DRILL_CF_TOKEN",
+        openlist_url: None,
+        target: "https://example.org/scene.tif",
+        skip_direct: true,
+        candidates: &candidates,
+        candidates_file: None,
+        speed_bytes: 65536,
+        speed_top_k: 3,
+        timeout: 2,
+        ca_file: None,
+        allow_http: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(code_ok, 0);
+    assert_eq!(rep_ok["worker"]["auth_ok"], true);
+    assert_eq!(rep_ok["worker"]["selection_mode"], "throughput");
+    assert_eq!(rep_ok["recommendation"]["relay"], "cf-proxy");
+    assert!(!rep_ok.to_string().contains("doc-secret"));
+
+    let (rep_bad, code_bad) = run_doctor(DoctorOptions {
+        worker_url: Some(&url),
+        cf_token: Some("wrong-secret"),
+        cf_token_env: "DRILL_CF_TOKEN",
+        openlist_url: None,
+        target: "https://example.org/scene.tif",
+        skip_direct: true,
+        candidates: &candidates,
+        candidates_file: None,
+        speed_bytes: 0,
+        speed_top_k: 3,
+        timeout: 2,
+        ca_file: None,
+        allow_http: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(code_bad, 1);
+    assert_eq!(rep_bad["worker"]["auth_ok"], false);
+    assert!(!rep_bad.to_string().contains("wrong-secret"));
 }

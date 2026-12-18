@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Instant;
@@ -30,6 +30,12 @@ pub struct EdgeProbeResult {
     pub status: u16,
     pub latency_ms: Option<f64>,
     pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_mibps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_ms: Option<f64>,
 }
 
 pub fn load_edge_candidates(
@@ -73,6 +79,19 @@ pub fn load_edge_candidates(
     Ok(deduped)
 }
 
+fn build_speed_url(origin: &str, speed_path: &str, speed_bytes: u64) -> String {
+    let mut sp = if speed_path.starts_with('/') {
+        speed_path.to_string()
+    } else {
+        format!("/{speed_path}")
+    };
+    if !sp.contains("bytes=") {
+        let sep = if sp.contains('?') { '&' } else { '?' };
+        sp.push_str(&format!("{sep}bytes={speed_bytes}"));
+    }
+    format!("{origin}{sp}")
+}
+
 pub async fn probe_edge_candidates(
     base_url: &str,
     candidates: Vec<String>,
@@ -80,6 +99,36 @@ pub async fn probe_edge_candidates(
     timeout: u64,
     ca_file: Option<&Path>,
     allow_http: bool,
+) -> Result<Vec<EdgeProbeResult>> {
+    probe_edge_candidates_with_speed(
+        base_url,
+        candidates,
+        probe_path,
+        timeout,
+        ca_file,
+        allow_http,
+        None,
+        None,
+        0,
+        0,
+        timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_edge_candidates_with_speed(
+    base_url: &str,
+    candidates: Vec<String>,
+    probe_path: &str,
+    timeout: u64,
+    ca_file: Option<&Path>,
+    allow_http: bool,
+    speed_path: Option<&str>,
+    speed_headers: Option<&HashMap<String, String>>,
+    speed_bytes: u64,
+    speed_top_k: usize,
+    speed_timeout: u64,
 ) -> Result<Vec<EdgeProbeResult>> {
     let origin = validate_base_origin(base_url, allow_http, "edge-base-url")?;
     let path = if probe_path.starts_with('/') {
@@ -112,6 +161,9 @@ pub async fn probe_edge_candidates(
                         status: 0,
                         latency_ms: None,
                         error: e.to_string(),
+                        throughput_mibps: None,
+                        speed_bytes: None,
+                        speed_ms: None,
                     };
                 }
             };
@@ -133,6 +185,9 @@ pub async fn probe_edge_candidates(
                         } else {
                             format!("status={}", resp.status)
                         },
+                        throughput_mibps: None,
+                        speed_bytes: None,
+                        speed_ms: None,
                     }
                 }
                 Err(e) => EdgeProbeResult {
@@ -141,6 +196,9 @@ pub async fn probe_edge_candidates(
                     status: 0,
                     latency_ms: None,
                     error: e.to_string(),
+                    throughput_mibps: None,
+                    speed_bytes: None,
+                    speed_ms: None,
                 },
             }
         });
@@ -163,6 +221,84 @@ pub async fn probe_edge_candidates(
             })
             .then_with(|| a.ip.cmp(&b.ip))
     });
+
+    if let Some(sp) = speed_path {
+        if !sp.is_empty() && speed_bytes > 0 && speed_top_k > 0 {
+            let speed_url = build_speed_url(&origin, sp, speed_bytes);
+            let min_accept = (speed_bytes / 2).max(1);
+            let mut tested = 0usize;
+            for item in &mut results {
+                if !item.ok || tested >= speed_top_k {
+                    continue;
+                }
+                tested += 1;
+                let Ok(speed_client) = HttpClient::new(
+                    Some(&item.ip),
+                    speed_timeout.max(1),
+                    0,
+                    0,
+                    ca_file,
+                    allow_http,
+                    true,
+                ) else {
+                    continue;
+                };
+                let started = Instant::now();
+                let resp = match speed_client
+                    .request(
+                        &speed_url,
+                        Method::GET,
+                        None,
+                        None,
+                        speed_headers,
+                        None,
+                        speed_bytes + 65536,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                if matches!(resp.status, 404 | 405 | 501) {
+                    // Older Worker without /probe: gracefully fall back to RTT ranking.
+                    break;
+                }
+                if resp.status == 200 || resp.status == 206 {
+                    let received = resp.data.as_ref().map(|d| d.len() as u64).unwrap_or(0);
+                    if received >= min_accept {
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let mibps = (((received as f64) / 1_048_576.0) / elapsed * 1000.0).round()
+                            / 1000.0;
+                        let speed_ms = (elapsed * 1000.0 * 10.0).round() / 10.0;
+                        item.throughput_mibps = Some(mibps);
+                        item.speed_bytes = Some(received);
+                        item.speed_ms = Some(speed_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        b.ok.cmp(&a.ok)
+            .then_with(|| {
+                b.throughput_mibps
+                    .is_some()
+                    .cmp(&a.throughput_mibps.is_some())
+            })
+            .then_with(|| {
+                b.throughput_mibps
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.throughput_mibps.unwrap_or(0.0))
+            })
+            .then_with(|| {
+                a.latency_ms
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.latency_ms.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
     Ok(results)
 }
 
@@ -175,9 +311,53 @@ pub async fn select_best_edge_ip(
     ca_file: Option<&Path>,
     allow_http: bool,
 ) -> Result<(String, Vec<EdgeProbeResult>)> {
+    select_best_edge_ip_with_speed(
+        base_url,
+        candidates,
+        candidates_file,
+        probe_path,
+        timeout,
+        ca_file,
+        allow_http,
+        None,
+        None,
+        0,
+        0,
+        timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn select_best_edge_ip_with_speed(
+    base_url: &str,
+    candidates: &[String],
+    candidates_file: Option<&Path>,
+    probe_path: &str,
+    timeout: u64,
+    ca_file: Option<&Path>,
+    allow_http: bool,
+    speed_path: Option<&str>,
+    speed_headers: Option<&HashMap<String, String>>,
+    speed_bytes: u64,
+    speed_top_k: usize,
+    speed_timeout: u64,
+) -> Result<(String, Vec<EdgeProbeResult>)> {
     let ips = load_edge_candidates(candidates, candidates_file)?;
-    let ranked =
-        probe_edge_candidates(base_url, ips, probe_path, timeout, ca_file, allow_http).await?;
+    let ranked = probe_edge_candidates_with_speed(
+        base_url,
+        ips,
+        probe_path,
+        timeout,
+        ca_file,
+        allow_http,
+        speed_path,
+        speed_headers,
+        speed_bytes,
+        speed_top_k,
+        speed_timeout,
+    )
+    .await?;
     if let Some(best) = ranked.iter().find(|r| r.ok) {
         return Ok((best.ip.clone(), ranked));
     }

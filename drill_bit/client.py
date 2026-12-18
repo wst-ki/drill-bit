@@ -395,6 +395,7 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
     with os.fdopen(fd, "r+b") as lock_file:
         if os.name == "nt":
             try:
+                lock_file.seek(0)
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 raise DownloadError("同一目标已有下载进程") from None
@@ -412,6 +413,64 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
             except BlockingIOError:
                 raise DownloadError("同一目标已有下载进程") from None
             yield
+
+
+def choose_adaptive_chunk_mib(total_size: int, concurrency: int) -> int:
+    """Deterministically choose chunk size in MiB based on total byte size and concurrency."""
+    mib = 1024 * 1024
+    if total_size <= 8 * mib:
+        return 8
+    slots = max(1, min(int(concurrency), 16))
+    for tier in (128, 64, 32, 16, 8, 4):
+        if total_size >= tier * slots * mib:
+            return max(tier, 8) if total_size >= 16 * mib else tier
+    return 4
+
+
+def detect_existing_checkpoint_chunk_mib(output: Path, total_size: int) -> int | None:
+    """Inspect existing .drill-parts/state.json (if any) to preserve chunk size on resume."""
+    dest = Path(output).absolute()
+    folder = dest.parent / f".{dest.name}.drill-parts"
+    if folder.is_symlink() or not folder.is_dir():
+        return None
+    manifest_path = folder / "state.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        state = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    if state.get("version") != 1 or state.get("size") != total_size:
+        return None
+    chunk_bytes = state.get("chunk_bytes")
+    mib = 1024 * 1024
+    if (
+        isinstance(chunk_bytes, int)
+        and not isinstance(chunk_bytes, bool)
+        and chunk_bytes > 0
+        and chunk_bytes % mib == 0
+    ):
+        chunk_mib = chunk_bytes // mib
+        if 1 <= chunk_mib <= 2048:
+            return chunk_mib
+    return None
+
+
+def resolve_chunk_mib(
+    output: Path,
+    total_size: int,
+    concurrency: int,
+    requested_chunk_mib: int | None,
+) -> tuple[int, str]:
+    """Resolve effective (chunk_mib, chunk_mode) honoring explicit values and existing checkpoints."""
+    if requested_chunk_mib is not None:
+        return requested_chunk_mib, "fixed"
+    existing = detect_existing_checkpoint_chunk_mib(output, total_size)
+    if existing is not None:
+        return existing, "auto"
+    return choose_adaptive_chunk_mib(total_size, concurrency), "auto"
 
 
 def parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
@@ -463,6 +522,7 @@ def run_chunked_download(
     identity: dict,
     fetch_part: PartFetcher,
     chunk_mib: int = 128,
+    chunk_mode: str = "fixed",
     concurrency: int = 4,
     retries: int = 2,
     recheck_source: RecheckFn | None = None,
@@ -628,45 +688,48 @@ def run_chunked_download(
             (folder / f"{i:06d}.part").unlink(missing_ok=True)
             (folder / f"{i:06d}.pending").unlink(missing_ok=True)
         manifest_path.unlink(missing_ok=True)
-        (folder / "lock").unlink(missing_ok=True)
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
 
-        finished = time.monotonic()
-        transfer_seconds = transfer_finished - transfer_started
-        mbps = (
-            round(new_completed_bytes / 1_000_000 / transfer_seconds, 3)
-            if new_completed_bytes and transfer_seconds > 0
-            else None
-        )
-        mibps = (
-            round(new_completed_bytes / 1_048_576 / transfer_seconds, 3)
-            if new_completed_bytes and transfer_seconds > 0
-            else None
-        )
-        return {
-            "output": str(dest),
-            "bytes": total_size,
-            "size_MB": round(total_size / 1_000_000, 6),
-            "sha256": actual_sha,
-            "expected_sha256_verified": bool(expected_sha256),
-            "seconds_this_run": round(finished - operation_started, 3),
-            "concurrency": concurrency,
-            "chunk_mib": chunk_mib,
-            "new_completed_bytes": new_completed_bytes,
-            "resumed_bytes": total_size - new_completed_bytes,
-            "download_MBps": mbps,
-            "download_MiBps": mibps,
-            "timings": {
-                "prepare_seconds": round(transfer_started - operation_started, 3),
-                "download_seconds": round(transfer_seconds, 3),
-                "source_recheck_seconds": round(recheck_finished - transfer_finished, 3),
-                "merge_verify_seconds": round(merge_finished - recheck_finished, 3),
-                "cleanup_seconds": round(finished - merge_finished, 3),
-            },
-        }
+    # Remove lock file and checkpoint directory after releasing the lock handle (required on Windows).
+    (folder / "lock").unlink(missing_ok=True)
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
+
+    finished = time.monotonic()
+    transfer_seconds = transfer_finished - transfer_started
+    mbps = (
+        round(new_completed_bytes / 1_000_000 / transfer_seconds, 3)
+        if new_completed_bytes and transfer_seconds > 0
+        else None
+    )
+    mibps = (
+        round(new_completed_bytes / 1_048_576 / transfer_seconds, 3)
+        if new_completed_bytes and transfer_seconds > 0
+        else None
+    )
+    return {
+        "output": str(dest),
+        "bytes": total_size,
+        "size_MB": round(total_size / 1_000_000, 6),
+        "sha256": actual_sha,
+        "expected_sha256_verified": bool(expected_sha256),
+        "seconds_this_run": round(finished - operation_started, 3),
+        "concurrency": concurrency,
+        "chunk_mib": chunk_mib,
+        "chunk_mode": chunk_mode,
+        "new_completed_bytes": new_completed_bytes,
+        "resumed_bytes": total_size - new_completed_bytes,
+        "download_MBps": mbps,
+        "download_MiBps": mibps,
+        "timings": {
+            "prepare_seconds": round(transfer_started - operation_started, 3),
+            "download_seconds": round(transfer_seconds, 3),
+            "source_recheck_seconds": round(recheck_finished - transfer_finished, 3),
+            "merge_verify_seconds": round(merge_finished - recheck_finished, 3),
+            "cleanup_seconds": round(finished - merge_finished, 3),
+        },
+    }
 
 
 class _RetryablePartError(Exception):

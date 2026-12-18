@@ -156,7 +156,7 @@ impl ColabRcloneRelay {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
@@ -248,7 +248,8 @@ impl ColabRcloneRelay {
             expected_sha256_verified: target.expected_sha256.is_some(),
             seconds_this_run: r3,
             concurrency,
-            chunk_mib,
+            chunk_mib: chunk_mib.unwrap_or(0),
+            chunk_mode: "rclone".to_string(),
             new_completed_bytes: actual_size,
             resumed_bytes: 0,
             download_mbps: mbps,

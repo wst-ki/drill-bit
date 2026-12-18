@@ -23,15 +23,20 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 > - **自定义域名**：仅当用户明确询问获取渠道时说明“需位于公共后缀列表 PSL 内、支持修改 NS 托管至 Cloudflare”，不推荐具体域名服务商，可提示到 Bilibili 搜索 `cloudflare托管`、`免费域名`。
 > - **R2 与银行卡**：开通 Cloudflare R2 通常需绑定国际信用卡（信用卡申请本身通常免费，R2 免费层每月含 10 GB 存储且免出口流量费），不做任何办卡或购买推荐；**不绑卡用户默认直接使用免 R2 的 `cf-proxy`（且吞吐更快）**。
 
-## 2. 标准执行流程（先探测，再传输）
+## 2. 标准执行流程（先体检/探测，再传输）
 
 > 环境已安装 Rust 二进制 `drill` 时优先使用 `drill <子命令>`；无编译/二进制环境时使用 `python3 scripts/drill.py <子命令>`，参数、配置与 `.drill-parts/state.json` 断点格式完全兼容。
 
-1. **先用 `edge-check` 筛查或传 `--edge-race` 优选入口 IP**（国内/受限网络必做）：
+0. **一键体检环境、Worker 鉴权与推荐路线（`doctor`）**：
    ```bash
-   drill edge-check --base-url https://your-worker.example.com
+   drill doctor --worker-url https://your-worker.example.com --cf-token-env DRILL_CF_TOKEN --json
    ```
-   - `cf-proxy` / `cf-r2` 若不指定入口 IP，默认 DNS 在国内部分网络可能落到极慢或超时节点。
+   - 一次返回本地环境、直连探测、Worker 默认 DNS / 优选 IP / `/probe` 微测速 / Token 鉴权、OpenList 连通性及推荐命令（输出绝不回显令牌）。
+1. **用 `edge-check` 筛查或传 `--edge-race` 两阶段优选入口 IP**（国内/受限网络必做）：
+   ```bash
+   drill edge-check --base-url https://your-worker.example.com --cf-token-env DRILL_CF_TOKEN
+   ```
+   - 传入 CF Token 时自动启用两阶段优选（阶段 1 并发探 RTT，阶段 2 对前 3 个节点做 `1 MiB` `/probe` 微测速；旧版 Worker 返回 404 时优雅回退 RTT 排序；传 `--speed-bytes 0` 可仅测 RTT）。
 2. **再 `probe` 核对大小与 HTTP 206 Range 支持**（不写大文件到本地）：
    ```bash
    drill probe \
@@ -52,7 +57,7 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --target 'https://example.org/dataset/scene.tif' \
      --output ./downloads/scene.tif
    ```
-   - 默认 `--chunk-mib 128`、`--concurrency 4`（常规带宽大文件可试用 `8`，`≥16` 可能反降）、`--low-speed-limit 1024`、`--low-speed-time 30`。
+   - 默认 `--chunk-mib auto`（按文件大小与并发度自动选择 `4–128 MiB`，并自动延续旧断点原分块大小；需固定时可传整数如 `--chunk-mib 128`）、`--concurrency 4`（常规带宽大文件可试用 `8`，`≥16` 可能反降）、`--low-speed-limit 1024`、`--low-speed-time 30`。
    - 远程 SSH 跑长任务请使用 `setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin`。
 4. **异步 `stage` + `pull`（Colab + rclone 路线）**：
    ```bash

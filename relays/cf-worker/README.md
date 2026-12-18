@@ -41,8 +41,10 @@ npx wrangler secret put TRANSIT_TOKEN
 
 ```bash
 curl -sS https://your-worker.example.com/health
-# 预期返回: {"ok": true, "service": "drill-bit-cf-worker", "r2_enabled": false}
+# 预期返回: {"ok": true, "service": "drill-bit-cf-worker", "r2_enabled": false, "probe_endpoint": "/probe"}
 ```
+
+> **关于 `/probe` 微测速端点**：本模板自 `0.2.0` 起新增了需 Bearer 鉴权的 `GET /probe?bytes=1048576`（流式返回 `64 KiB`–`4 MiB` 测试字节，不回源、不触碰 R2），供客户端 `edge-check` 与 `--edge-race` 进行真实下行微测速；未升级的旧版 Worker 返回 `404` 时，客户端会自动优雅降级为 RTT 延迟排序，保持完全向后兼容。
 
 ---
 

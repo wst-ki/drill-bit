@@ -7,8 +7,8 @@ use reqwest::Method;
 use serde_json::json;
 
 use crate::client::{
-    fetch_http_range_part, probe_http_range, run_chunked_download, sha256_file, DownloadReport,
-    DownloadTimings, HttpClient, PartFetchFn,
+    fetch_http_range_part, probe_http_range, resolve_chunk_mib, run_chunked_download, sha256_file,
+    DownloadReport, DownloadTimings, HttpClient, PartFetchFn,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
@@ -125,6 +125,7 @@ pub async fn download_single_stream(
         seconds_this_run: r3,
         concurrency: 1,
         chunk_mib: 0,
+        chunk_mode: "single-stream".to_string(),
         new_completed_bytes: actual_size,
         resumed_bytes: 0,
         download_mbps: mbps,
@@ -163,7 +164,7 @@ impl DirectRelay {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
@@ -191,6 +192,7 @@ impl DirectRelay {
             .await;
         }
 
+        let (eff_chunk_mib, chunk_mode) = resolve_chunk_mib(output, size, concurrency, chunk_mib);
         let identity = json!({
             "relay": "direct",
             "url": target.source,
@@ -223,7 +225,8 @@ impl DirectRelay {
             size,
             identity,
             fetch_part,
-            chunk_mib,
+            eff_chunk_mib,
+            chunk_mode,
             concurrency,
             retries,
             None,

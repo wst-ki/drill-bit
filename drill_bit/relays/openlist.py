@@ -5,7 +5,13 @@ import json
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-from ..client import DownloadError, HttpClient, fetch_http_range_part, run_chunked_download
+from ..client import (
+    DownloadError,
+    HttpClient,
+    fetch_http_range_part,
+    resolve_chunk_mib,
+    run_chunked_download,
+)
 from ..source import SourceTarget, validate_base_origin
 from .base import ProbeInfo, RelayAdapter
 
@@ -112,7 +118,7 @@ class OpenListRelay(RelayAdapter):
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:
@@ -122,6 +128,7 @@ class OpenListRelay(RelayAdapter):
         size = int(identity["size"])
         if target.expected_size is not None and target.expected_size != size:
             raise DownloadError(f"文件大小与清单不一致：清单 {target.expected_size}，实际 {size}")
+        eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
         return run_chunked_download(
             output=output,
             total_size=size,
@@ -135,7 +142,8 @@ class OpenListRelay(RelayAdapter):
                 total_size=size,
                 target=part_path,
             ),
-            chunk_mib=chunk_mib,
+            chunk_mib=eff_chunk_mib,
+            chunk_mode=chunk_mode,
             concurrency=concurrency,
             retries=retries,
             recheck_source=lambda: self._resolve_source(target.source)[0],

@@ -115,7 +115,7 @@ class ColabRcloneRelay(RelayAdapter):
         target: SourceTarget,
         output: Path,
         *,
-        chunk_mib: int = 128,
+        chunk_mib: int | None = None,
         concurrency: int = 4,
         retries: int = 2,
     ) -> dict:
@@ -161,6 +161,7 @@ class ColabRcloneRelay(RelayAdapter):
             "seconds_this_run": round(elapsed, 3),
             "concurrency": concurrency,
             "chunk_mib": chunk_mib,
+            "chunk_mode": "rclone",
             "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
             "download_MiBps": round(actual_size / 1_048_576 / elapsed, 3) if elapsed > 0 else None,
             "mode": "rclone",

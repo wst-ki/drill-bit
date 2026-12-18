@@ -5,6 +5,7 @@
  *
  * Endpoints (all except /health require `Authorization: Bearer <TRANSIT_TOKEN>`):
  *   GET    /health                    -> liveness check
+ *   GET    /probe?bytes=1048576       -> authenticated 1 MiB micro-speed test stream (no R2)
  *   GET    /proxy?url=...             -> Range-transparent streaming proxy (no R2)
  *   POST   /transfer                  -> probe upstream & build stateless chunk plan
  *   GET    /transfer/:id              -> idempotent plan re-probe
@@ -24,6 +25,10 @@ export interface Env {
 const MB = 1024 * 1024;
 const DEFAULT_CHUNK_MB = 128;
 const MAX_CHUNK_MB = 2048;
+const DEFAULT_PROBE_BYTES = 1048576;
+const MIN_PROBE_BYTES = 64 * 1024;
+const MAX_PROBE_BYTES = 4 * 1024 * 1024;
+const PROBE_STREAM_CHUNK = 64 * 1024;
 
 interface Job {
   u: string;
@@ -188,7 +193,12 @@ export default {
     const path = reqUrl.pathname;
 
     if (path === '/health') {
-      return json({ ok: true, service: 'drill-bit-cf-worker', r2_enabled: Boolean(env.TRANSIT) });
+      return json({
+        ok: true,
+        service: 'drill-bit-cf-worker',
+        r2_enabled: Boolean(env.TRANSIT),
+        probe_endpoint: '/probe',
+      });
     }
 
     if (!(await constantTimeBearerMatch(req.headers.get('authorization'), env.TRANSIT_TOKEN))) {
@@ -196,6 +206,40 @@ export default {
     }
 
     try {
+      // 0) Authenticated micro-speed probe stream (zero upstream fetch, zero R2)
+      if (path === '/probe' && req.method === 'GET') {
+        const rawBytes = reqUrl.searchParams.get('bytes');
+        const parsed = rawBytes !== null ? Number(rawBytes) : NaN;
+        const requested =
+          Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : DEFAULT_PROBE_BYTES;
+        const totalBytes = Math.min(Math.max(requested, MIN_PROBE_BYTES), MAX_PROBE_BYTES);
+
+        const block = new Uint8Array(PROBE_STREAM_CHUNK);
+        block.fill(0x44);
+        let remaining = totalBytes;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (remaining <= 0) {
+              controller.close();
+              return;
+            }
+            const nextSize = Math.min(remaining, PROBE_STREAM_CHUNK);
+            controller.enqueue(nextSize === PROBE_STREAM_CHUNK ? block : block.subarray(0, nextSize));
+            remaining -= nextSize;
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': String(totalBytes),
+            'cache-control': 'no-store',
+            'x-drill-probe-bytes': String(totalBytes),
+          },
+        });
+      }
+
       // 1) Direct streaming proxy (cf-proxy): Source -> Worker -> Client (no R2)
       if (path === '/proxy' && req.method === 'GET') {
         const targetRaw = reqUrl.searchParams.get('url');
@@ -356,6 +400,7 @@ export default {
         service: 'drill-bit-cf-worker',
         endpoints: [
           'GET /health',
+          'GET /probe?bytes=1048576',
           'GET /proxy?url=',
           'POST /transfer',
           'GET|DELETE /transfer/:id',

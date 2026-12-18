@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::client::{
-    fetch_http_range_part, run_chunked_download, DownloadReport, HttpClient, PartFetchFn, RecheckFn,
+    fetch_http_range_part, resolve_chunk_mib, run_chunked_download, DownloadReport, HttpClient,
+    PartFetchFn, RecheckFn,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
@@ -260,7 +261,7 @@ impl OpenListRelay {
         &self,
         target: &SourceTarget,
         output: &Path,
-        chunk_mib: usize,
+        chunk_mib: Option<usize>,
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
@@ -277,6 +278,7 @@ impl OpenListRelay {
                 )));
             }
         }
+        let (eff_chunk_mib, chunk_mode) = resolve_chunk_mib(output, size, concurrency, chunk_mib);
         let http = self.http_data.clone();
         let fetch_part: PartFetchFn = Arc::new(move |_idx, start, end, count, part_path| {
             let http = http.clone();
@@ -310,7 +312,8 @@ impl OpenListRelay {
             size,
             identity,
             fetch_part,
-            chunk_mib,
+            eff_chunk_mib,
+            chunk_mode,
             concurrency,
             retries,
             Some(recheck),
