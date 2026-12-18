@@ -5,7 +5,7 @@
 <h1 align="center">drill-bit（钻头）</h1>
 
 <p align="center">
-  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.1.0-f0cd8f?style=flat-square" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.2.0-f0cd8f?style=flat-square" alt="Release v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-48b8d0?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Rust-reqwest%20%2B%20rustls-0d354f?style=flat-square" alt="Rust CLI" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20zero--deps-0d354f?style=flat-square" alt="Python Zero Deps" />
