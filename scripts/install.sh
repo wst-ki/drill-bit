@@ -14,7 +14,7 @@ Usage: install.sh [OPTIONS]
 Install the prebuilt Rust `drill` CLI binary from wst-ki/drill-bit GitHub Releases.
 
 Options:
-  --version <tag>   Release tag to install (default: latest, e.g. v0.2.0)
+  --version <tag>   Release tag to install (default: latest, e.g. v0.3.0)
   --dir <path>      Target bin directory (default: ~/.local/bin)
   --mirror <url>    Optional release download base URL prefix
   -h, --help        Show this help message
@@ -84,7 +84,7 @@ if [ "$VERSION" = "latest" ]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
   TAG="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$TAG" ]; then
-    echo "Failed to resolve latest release tag from GitHub API; pass --version v0.2.0 explicitly." >&2
+    echo "Failed to resolve latest release tag from GitHub API; pass --version v0.3.0 explicitly." >&2
     exit 1
   fi
 else

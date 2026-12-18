@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drill-bit"
-version = "0.2.0"
+version = "0.3.0"
 description = "Modular remote-sensing and scientific large-file transfer toolkit and agent skill (CF Workers/R2, OpenList, Colab+rclone)."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -1,6 +1,6 @@
 [package]
 name = "drill-bit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Modular remote-sensing and scientific large-file transfer CLI (CF Workers/R2, OpenList, Colab+rclone)."
 license = "MIT"

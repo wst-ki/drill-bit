@@ -28,11 +28,12 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 
 > 环境已安装 Rust 二进制 `drill` 时优先使用 `drill <子命令>`；无编译/二进制环境时使用 `python3 scripts/drill.py <子命令>`，参数、配置与 `.drill-parts/state.json` 断点格式完全兼容。
 
-0. **一键体检环境、Worker 鉴权与推荐路线（`doctor`）**：
+0. **首次配置向导（`setup`）与一键体检（`doctor`）**：
    ```bash
-   drill doctor --worker-url https://your-worker.example.com --cf-token-env DRILL_CF_TOKEN --json
+   drill setup                               # 交互写入 ~/.config/drill-bit/config.json 与 0600 独立凭据文件
+   drill doctor --json                       # 自动读取默认配置，检测直连/Worker/鉴权/推荐路线（不回显令牌）
    ```
-   - 一次返回本地环境、直连探测、Worker 默认 DNS / 优选 IP / `/probe` 微测速 / Token 鉴权、OpenList 连通性及推荐命令（输出绝不回显令牌）。
+   - 完成 `setup` 后日常拉取只需一行 `drill pull 'https://example.org/dataset/scene.tif'`（默认开启 `edge_race`、Top-3 故障切换池、单文件偏移直写 `1×` 磁盘占用与 TTY 实时进度条）。
 1. **用 `edge-check` 筛查或传 `--edge-race` 两阶段优选入口 IP**（国内/受限网络必做）：
    ```bash
    drill edge-check --base-url https://your-worker.example.com --cf-token-env DRILL_CF_TOKEN
@@ -58,9 +59,10 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --target 'https://example.org/dataset/scene.tif' \
      --output ./downloads/scene.tif
    ```
-   - 默认 `--chunk-mib auto`（按文件大小与并发度自动选择 `4–128 MiB`，并自动延续旧断点原分块大小；需固定时可传整数如 `--chunk-mib 128`）、`--concurrency 4`（常规带宽大文件可试用 `8`，`≥16` 可能反降）、`--low-speed-limit 1024`、`--low-speed-time 30`。
+   - 默认 `--chunk-mib auto`（按文件大小与并发度自动选择 `4–128 MiB`，并自动延续旧断点原分块大小）、`--storage-mode auto`（新任务默认单文件偏移直写 `data.downloading` 省一半磁盘，兼容旧版 `000000.part` 断点续传，遇到断流支持块内 `Range` 续传与备用边缘 IP 故障切换）、`--concurrency 4`（批量清单可用 `--file-concurrency 2..4 --skip-existing --continue-on-error`，失败项自动写入 `failed_manifest.json` 以便复跑）。
    - 远程 SSH 跑长任务请使用 `setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin`。
 4. **异步 `stage` + `pull`（Colab + OneDrive 零 CF 直拉，或转接 OpenList + CF）**：
+   - 可直接使用交互式 Notebook [`relays/colab-rclone/drill_stage.ipynb`](relays/colab-rclone/drill_stage.ipynb)（支持 `--skip-existing`、`--sync-remote-manifest`、`--continue-on-error` 与小文件 `--pack-tar` 防 429）。
    ```bash
    # 1) 生成 Colab 转存任务包（纯 OneDrive 零 CF 路线无需 --openlist-prefix）
    drill stage \
@@ -68,10 +70,10 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --rclone-remote onedrive:remote-sensing-staging \
      --out-dir ./stage-bundle
    ```
-   在 Colab 运行生成的 `drill_stage.py` 产出 `staged_manifest.json` 后，本机执行：
+   在 Colab 运行生成的 `drill_stage.py`（或 Notebook）产出 `staged_manifest.json` 后，本机执行：
    ```bash
-   # 批量按 staged_manifest.json 拉取（或直接单文件 --target 'onedrive:remote-sensing-staging/scene.tif'）
-   drill pull --relay colab-rclone --list staged_manifest.json --concurrency 4 --out-dir ./downloads
+   # 批量按 staged_manifest.json 拉取（支持 --skip-existing 与 --file-concurrency）
+   drill pull --relay colab-rclone --list staged_manifest.json --skip-existing --file-concurrency 2 --concurrency 4 --out-dir ./downloads
    drill probe --relay colab-rclone --target 'onedrive:remote-sensing-staging/scene.tif'
    ```
    若遇 Google Drive（国内不可直连）或受限机房直连 OneDrive 抖动，在 `stage` 时补 `--openlist-prefix /gdrive/...`，下半段改用 `--relay openlist --edge-race` 无缝接力即可。

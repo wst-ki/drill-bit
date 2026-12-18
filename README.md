@@ -5,10 +5,12 @@
 <h1 align="center">drill-bit（钻头）</h1>
 
 <p align="center">
-  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.2.0-f0cd8f?style=flat-square" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.3.0-f0cd8f?style=flat-square" alt="Release v0.3.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-48b8d0?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Rust-reqwest%20%2B%20rustls-0d354f?style=flat-square" alt="Rust CLI" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20zero--deps-0d354f?style=flat-square" alt="Python Zero Deps" />
+  <a href="https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" /></a>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/wst-ki/drill-bit/tree/main/relays/cf-worker/quick-deploy"><img src="https://img.shields.io/badge/Deploy_to-Cloudflare_Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Deploy to Cloudflare Workers" /></a>
 </p>
 
 > 面向科研与遥感用户的**模块化大规模数据获取框架与独立 Agent Skill**：不用传统 VPN，通过 **数据源层 → 中转站层 → 用户端层** 的自由组合，将分散在不同网络条件下的 **Cloudflare Workers / R2**、**OpenList**、**Colab + rclone** 与**高并发分块断点引擎**统一起来，让不同基础条件的研究者都能用同一套流程把海外数据稳定、逐字节校验地拉回本地。
@@ -137,27 +139,33 @@ python3 scripts/drill.py --version
 
 ---
 
-### 第二步：部署你自己的中转站（以最快的零绑卡 `cf-proxy` 为例）
+### 第二步：部署你自己的中转站（零 Node.js 网页部署或一键按钮）
 
-只需 3 条命令即可完成部署，详见完整教程 [relays/cf-worker/README.md](relays/cf-worker/README.md)：
+无需安装 Node.js 或 `wrangler`，点击下方按钮或在浏览器复制 [worker.bundle.js](relays/cf-worker/worker.bundle.js) 即可完成免 R2 的 `cf-proxy` 部署（完整 4 步图文说明见 [relays/cf-worker/README.md](relays/cf-worker/README.md)）：
+
+- **一键部署按钮**：<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/wst-ki/drill-bit/tree/main/relays/cf-worker/quick-deploy"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" /></a>（部署后在 Settings 添加 Secret `TRANSIT_TOKEN` 并绑定自定义域名）
+- **网页粘贴**：打开 `relays/cf-worker/worker.bundle.js` → 复制到 Cloudflare Workers 编辑器 → Deploy → 配置 `TRANSIT_TOKEN` 与自定义域名
+- **命令行方式**（可选）：
+  ```bash
+  cd relays/cf-worker
+  cp wrangler.jsonc.example wrangler.jsonc
+  npx wrangler deploy
+  npx wrangler secret put TRANSIT_TOKEN
+  ```
+
+### 第三步：运行 `drill setup` 配置向导，之后只需一行 `drill pull <URL>`
+
 ```bash
-cd relays/cf-worker
-cp wrangler.jsonc.example wrangler.jsonc
-# 编辑 wrangler.jsonc，把 your-worker.example.com 改成你托管在 Cloudflare 的子域名
-npx wrangler deploy
-npx wrangler secret put TRANSIT_TOKEN
-```
-把令牌以 `0600` 权限保存在本机（不要写进 Git 仓库）：
-```bash
-mkdir -p ~/.config/drill-bit && chmod 700 ~/.config/drill-bit
-# 交互输入或安全写入令牌文件（去掉末尾多余换行）：
-stty -echo; IFS= read -r tok; stty echo; printf '%s' "$tok" > ~/.config/drill-bit/transit.token
-chmod 600 ~/.config/drill-bit/transit.token
+# 3 问交互向导：自动创建 ~/.config/drill-bit/config.json（0600）与独立 transit.token（0600，绝不嵌入 config.json）
+drill setup
+
+# 日常拉取简化为一行（自动加载默认配置、edge-race 优选 Top-3 故障切换池、单文件偏移直写 1x 磁盘与 TTY 实时进度条）
+drill pull 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif'
 ```
 
 ---
 
-### 第三步：常用命令实战
+### 进阶命令与实战
 
 #### 0. 一键体检网络、Worker 鉴权与推荐路线（`drill doctor`）
 ```bash
@@ -166,12 +174,12 @@ drill doctor --worker-url https://your-worker.example.com --cf-token-file ~/.con
 # 给 AI Agent 或脚本解析时可加 --json，跳过外网测试可加 --skip-direct
 ```
 
-#### 1. 优选 CF 入口 IP 并一键试跑公开 Sentinel-2 遥感样本
+#### 1. 优选 CF 入口 IP 与故障切换（`edge-check` / `--edge-race`）
 ```bash
 # 两阶段优选：先并发探 /health 筛 RTT，再对前 3 个节点做 1 MiB /probe 微测速（老版 Worker 自动回退 RTT）
 drill edge-check --base-url https://your-worker.example.com --cf-token-file ~/.config/drill-bit/transit.token
 
-# 或直接在 pull 时加 --edge-race 自动优选并拉取（默认自适应分块 × 4 并发）
+# pull 时启用 --edge-race 会自动保留 Top-3 可用边缘 IP 故障切换池；某块遇低速停滞/断流自动切备用 IP 重试并保留块内 Range 进度
 drill pull \
   --relay cf-proxy \
   --worker-url https://your-worker.example.com \
@@ -180,7 +188,10 @@ drill pull \
   --target 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif' \
   --output ./downloads/B04.tif
 ```
-> **关于默认自适应分块（`--chunk-mib auto`）**：自 `0.2.0` 起，不传 `--chunk-mib` 时客户端按文件大小与并发度自动选择 `4–128 MiB` 分块（如 `152 MiB` 4 并发选 `32 MiB`，`≥512 MiB` 选 `128 MiB`），同时兼容旧版固定分块中断留下的 `.drill-parts` 无缝续传；如需强制固定分块，显式传 `--chunk-mib 128` 即可。
+> **关于 `v0.3.0` 下载内核升级**：
+> - **单文件偏移直写（默认 `--storage-mode auto`）**：预分配单个 `.drill-parts/data.downloading` 按字节偏移直写，磁盘峰值从 `2×` 降至 `1×`，免除大文件末尾复制合并 I/O；同时无缝兼容旧版 `v0.2.0` 的 `000000.part` 断点续传（也可显式传 `--storage-mode parts`）。
+> - **块内 Range 续传**：遇到流提前中断或低速熔断时记录 `partial` 字节偏移，重试直接发送 `Range: bytes=<已有偏移>-<块尾>`。
+> - **自适应分块（`--chunk-mib auto`）**：按文件大小与并发度自动选择 `4–128 MiB` 分块并延续旧断点分块大小；**交互终端（TTY）**自动在 stderr 渲染单行实时进度条（总速度、ETA、已完成分块与当前边缘 IP），重定向日志时保持简洁日志行。
 
 #### 2. 先探测大小与 Range 支持，或访问需要鉴权的数据源（如 NASA Earthdata / 私有仓库）
 ```bash
@@ -194,18 +205,23 @@ drill probe \
 ```
 同时支持 `--upstream-bearer-env`、`--upstream-cookie-file` 与多组 `--upstream-header`。
 
-#### 3. 批量下载清单 + 校验 + 远程 SSH 后台长任务
+#### 3. 批量下载清单（幂等续跑 + 文件级并行 + 自动失败回吐）与后台长任务
 ```bash
-# 批量下载文本清单（每行 1 个 URL）或带 expected_size / expected_sha256 的 JSON 清单
+# 批量并发拉取：--skip-existing 核对大小/SHA-256 跳过已完成文件，--file-concurrency 并行拉多文件（总连接受 --concurrency 全局上限控制）
 drill pull \
   --relay cf-proxy \
   --worker-url https://your-worker.example.com \
   --cf-token-file ~/.config/drill-bit/transit.token \
   --resolve-ip <EDGE_IP> \
   --concurrency 8 \
+  --file-concurrency 2 \
+  --skip-existing \
   --list urls.txt \
   --out-dir ./downloads \
   --continue-on-error
+
+# 如有失败项，自动生成 ./downloads/failed_manifest.json，直接复跑补齐即可：
+drill pull --list ./downloads/failed_manifest.json --out-dir ./downloads --skip-existing
 
 # 独立校验本地已有文件的大小与 SHA-256
 drill verify --file ./downloads/B04.tif \
@@ -216,8 +232,8 @@ drill verify --file ./downloads/B04.tif \
 > setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &
 > ```
 
-#### 4. 零 CF 纯 OneDrive 中转、R2 分块缓冲与 Colab + OpenList 两阶段
-- **零 CF / 零域名（OneDrive 直接作中转站）**：先生成纯 rclone 任务包在 Colab 转存至 OneDrive，再由本机 `rclone` 多流直拉并校验 SHA-256（也可直接传 `--target 'onedrive:staging/B04.tif'` 探测或拉取）：
+#### 4. 零 CF 纯 OneDrive 中转（含 `Open in Colab` 工作台）、R2 分块缓冲与 OpenList 两阶段
+- **零 CF / 零域名（OneDrive 直接作中转站）**：推荐直接点击 <a href="https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" height="18" /></a> 打开 [drill_stage.ipynb](relays/colab-rclone/drill_stage.ipynb) 完成断点滚动转存（支持 `--skip-existing`、`--sync-remote-manifest`、`--continue-on-error` 与小文件防 429 的 `--pack-tar`），再回到本机直拉并校验 SHA-256：
   ```bash
   drill stage --list urls.txt --rclone-remote onedrive:staging --out-dir ./stage-bundle
   drill probe --relay colab-rclone --target 'onedrive:staging/B04.tif'
