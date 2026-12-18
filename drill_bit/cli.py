@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .client import DownloadError, HttpClient, sha256_file
 from .config import (
     DEFAULT_CHUNK_MIB,
@@ -438,6 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="drill",
         description="drill-bit: 模块化大规模科研与遥感数据跨网中转下载工具",
     )
+    parser.add_argument("--version", action="version", version=f"drill {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_probe = sub.add_parser("probe", help="探测数据源大小、HTTP Range 支持与中转状态")

@@ -162,5 +162,6 @@ class ColabRcloneRelay(RelayAdapter):
             "concurrency": concurrency,
             "chunk_mib": chunk_mib,
             "download_MBps": round(actual_size / 1_000_000 / elapsed, 3) if elapsed > 0 else None,
+            "download_MiBps": round(actual_size / 1_048_576 / elapsed, 3) if elapsed > 0 else None,
             "mode": "rclone",
         }

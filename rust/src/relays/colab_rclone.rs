@@ -234,6 +234,11 @@ impl ColabRcloneRelay {
         } else {
             None
         };
+        let mibps = if elapsed > 0.0 {
+            Some(((actual_size as f64) / 1_048_576.0 / elapsed * 1000.0).round() / 1000.0)
+        } else {
+            None
+        };
 
         Ok(DownloadReport {
             output: dest.display().to_string(),
@@ -247,6 +252,7 @@ impl ColabRcloneRelay {
             new_completed_bytes: actual_size,
             resumed_bytes: 0,
             download_mbps: mbps,
+            download_mibps: mibps,
             timings: DownloadTimings {
                 prepare_seconds: 0.0,
                 download_seconds: r3,

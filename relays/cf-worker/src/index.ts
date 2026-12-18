@@ -15,7 +15,7 @@
  */
 
 export interface Env {
-  TRANSIT: R2Bucket;
+  TRANSIT?: R2Bucket;
   TRANSIT_TOKEN: string;
   ALLOWED_HOSTS?: string;
   ALLOW_INSECURE_UPSTREAM?: string;
@@ -188,7 +188,7 @@ export default {
     const path = reqUrl.pathname;
 
     if (path === '/health') {
-      return json({ ok: true, service: 'drill-bit-cf-worker' });
+      return json({ ok: true, service: 'drill-bit-cf-worker', r2_enabled: Boolean(env.TRANSIT) });
     }
 
     if (!(await constantTimeBearerMatch(req.headers.get('authorization'), env.TRANSIT_TOKEN))) {
@@ -224,8 +224,17 @@ export default {
         return new Response(upstream.body, { status: upstream.status, headers: out });
       }
 
-      // 2) Create stateless transfer plan
+      // 2) Create stateless transfer plan (requires R2 binding TRANSIT)
       if (path === '/transfer' && req.method === 'POST') {
+        if (!env.TRANSIT) {
+          return json(
+            {
+              error:
+                'R2 bucket binding TRANSIT is not configured; use /proxy (cf-proxy) or bind an R2 bucket in wrangler.jsonc',
+            },
+            501,
+          );
+        }
         const body = (await req.json()) as {
           url?: string;
           chunk_size_mb?: number;
@@ -245,6 +254,15 @@ export default {
       // 3) Job-level & part-level R2 transit operations
       const match = path.match(/^\/transfer\/([A-Za-z0-9_-]+)(?:\/part\/(\d+))?$/);
       if (match) {
+        if (!env.TRANSIT) {
+          return json(
+            {
+              error:
+                'R2 bucket binding TRANSIT is not configured; use /proxy (cf-proxy) or bind an R2 bucket in wrangler.jsonc',
+            },
+            501,
+          );
+        }
         const id = match[1];
         let job: Job;
         try {

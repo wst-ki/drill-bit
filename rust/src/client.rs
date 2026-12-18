@@ -448,6 +448,8 @@ pub struct DownloadReport {
     pub resumed_bytes: u64,
     #[serde(rename = "download_MBps")]
     pub download_mbps: Option<f64>,
+    #[serde(rename = "download_MiBps")]
+    pub download_mibps: Option<f64>,
     pub timings: DownloadTimings,
 }
 
@@ -669,7 +671,7 @@ pub async fn run_chunked_download(
                 .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
             std::fs::rename(&pending_path, &final_path)?;
 
-            {
+            let (done_parts, done_bytes) = {
                 let mut guard = state.lock().await;
                 guard.completed.insert(
                     idx.to_string(),
@@ -679,12 +681,23 @@ pub async fn run_chunked_download(
                     },
                 );
                 save_state_atomic(&manifest_path, &guard)?;
-            }
-            {
+                let dp = guard.completed.len();
+                let db: u64 = guard.completed.values().map(|r| r.bytes).sum();
+                (dp, db)
+            };
+            let new_now = {
                 let mut bytes_guard = new_completed_bytes.lock().await;
                 *bytes_guard += count;
-            }
-            println!("完成分块 {}/{}", idx + 1, total_parts);
+                *bytes_guard
+            };
+            let pct = (done_bytes as f64 / total_size as f64) * 100.0;
+            let elapsed = transfer_started.elapsed().as_secs_f64().max(0.001);
+            let rate_mibps = (new_now as f64) / 1_048_576.0 / elapsed;
+            println!(
+                "完成分块 {done_parts}/{total_parts} ({pct:.1}%, {done_mib:.1}/{total_mib:.1} MiB, {rate_mibps:.1} MiB/s)",
+                done_mib = (done_bytes as f64) / 1_048_576.0,
+                total_mib = (total_size as f64) / 1_048_576.0,
+            );
             Ok(())
         });
     }
@@ -822,6 +835,11 @@ pub async fn run_chunked_download(
     } else {
         None
     };
+    let mibps = if new_bytes > 0 && transfer_secs > 0.0 {
+        Some(round3((new_bytes as f64) / 1_048_576.0 / transfer_secs))
+    } else {
+        None
+    };
 
     Ok(DownloadReport {
         output: dest.display().to_string(),
@@ -835,6 +853,7 @@ pub async fn run_chunked_download(
         new_completed_bytes: new_bytes,
         resumed_bytes: total_size.saturating_sub(new_bytes),
         download_mbps: mbps,
+        download_mibps: mibps,
         timings: DownloadTimings {
             prepare_seconds: round3(transfer_started.duration_since(op_started).as_secs_f64()),
             download_seconds: round3(transfer_secs),

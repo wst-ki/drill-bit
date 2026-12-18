@@ -554,7 +554,15 @@ def run_chunked_download(
                     new_completed_bytes += count
                     state["completed"][str(index)] = {"bytes": count, "sha256": part_sha}
                     save_json_atomic(manifest_path, state)
-                    print(f"完成分块 {index + 1}/{len(ranges)}", flush=True)
+                    done_parts = len(state["completed"])
+                    done_bytes = sum(int(v.get("bytes", 0)) for v in state["completed"].values())
+                    pct = (done_bytes / total_size) * 100.0 if total_size else 0.0
+                    elapsed = max(time.monotonic() - transfer_started, 0.001)
+                    rate_mibps = new_completed_bytes / 1_048_576 / elapsed
+                    print(
+                        f"完成分块 {done_parts}/{len(ranges)} ({pct:.1f}%, {done_bytes / 1_048_576:.1f}/{total_size / 1_048_576:.1f} MiB, {rate_mibps:.1f} MiB/s)",
+                        flush=True,
+                    )
                 return
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -633,6 +641,11 @@ def run_chunked_download(
             if new_completed_bytes and transfer_seconds > 0
             else None
         )
+        mibps = (
+            round(new_completed_bytes / 1_048_576 / transfer_seconds, 3)
+            if new_completed_bytes and transfer_seconds > 0
+            else None
+        )
         return {
             "output": str(dest),
             "bytes": total_size,
@@ -645,6 +658,7 @@ def run_chunked_download(
             "new_completed_bytes": new_completed_bytes,
             "resumed_bytes": total_size - new_completed_bytes,
             "download_MBps": mbps,
+            "download_MiBps": mibps,
             "timings": {
                 "prepare_seconds": round(transfer_started - operation_started, 3),
                 "download_seconds": round(transfer_seconds, 3),

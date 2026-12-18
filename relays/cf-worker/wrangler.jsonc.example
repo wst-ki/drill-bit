@@ -4,12 +4,15 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-16",
   "compatibility_flags": ["nodejs_compat"],
-  "r2_buckets": [
-    {
-      "binding": "TRANSIT",
-      "bucket_name": "drill-bit-transit"
-    }
-  ],
+  // Default zero-card setup (`cf-proxy` only): no R2 binding required; `npx wrangler deploy` works out of the box.
+  // To also enable `cf-r2` chunk buffering, create the bucket (`npx wrangler r2 bucket create drill-bit-transit`)
+  // and uncomment the `r2_buckets` block below:
+  // "r2_buckets": [
+  //   {
+  //     "binding": "TRANSIT",
+  //     "bucket_name": "drill-bit-transit"
+  //   }
+  // ],
   // Option A (recommended for mainland China): bind a custom domain managed on Cloudflare DNS.
   // Option B (zero-domain fallback): remove `routes`, set `"workers_dev": true`, and use your `*.workers.dev` URL.
   "routes": [
