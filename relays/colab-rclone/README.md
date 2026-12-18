@@ -1,5 +1,11 @@
 # Colab + OneDrive + rclone 中转指南（零 Cloudflare / 零域名）
 
+<p>
+  <a href="https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" /></a>
+</p>
+
+> **一键启动**：直接点击上方 **Open in Colab** 打开 [drill_stage.ipynb](drill_stage.ipynb)，按 5 格表单即可完成 `rclone` 授权（支持上传 `rclone.conf` / 掩码粘贴 token / 从 Google Drive 复制）、断点滚动转存（`--skip-existing --sync-remote-manifest --continue-on-error`）、可选 `.tar` 小文件打包与清单导出，无需手动上传脚本。
+
 `drill-bit` 模块化架构的核心原则是：**中转站层的本质，是把跨洋直连拆成“海外近源抓取 + 国内友好回拉”两段——只要某个中转介质对你的本地网络本来就快，就不需要额外再绕一层 Cloudflare。**
 
 如果你手头有 **Microsoft 365 / 高校教育版或个人版 OneDrive**，那么 **OneDrive 本身就已经是一个免费的“自带国内可直连边缘”中转站**：
@@ -33,9 +39,17 @@ drill stage \
 !python3 drill_stage.py \
   --urls-file urls.txt \
   --remote onedrive:remote-sensing-staging \
-  --manifest-out staged_manifest.json
+  --manifest-out staged_manifest.json \
+  --workers 2 \
+  --skip-existing \
+  --sync-remote-manifest \
+  --continue-on-error
 ```
-`drill_stage.py` 会**逐个下载 → 计算 `size` 与 `sha256` → 上传 OneDrive → 立即删除 Colab 本地临时文件**（滚动清理，避免撑爆 Colab 百 GB 临时盘），最后产出标准 `staged_manifest.json`。
+`drill_stage.py` 会支持：
+- **滚动清盘 + 逐件同步清单**：每下载完 1 个文件 → 校验 `size` / `sha256` → 上传 OneDrive → 立即删除 Colab 本地临时文件，并将最新 `staged_manifest.json` 实时同步到远端（Colab 断线最多损失当前正在传的那 1 个文件，重跑加 `--skip-existing --sync-remote-manifest` 原地接续）；
+- **失败隔离**：加 `--continue-on-error` 后失败条目自动写入 `failed_stage.json`，可直接复跑补齐；
+- **小文件防 429**：大量 KB/MB 级碎文件可加 `--pack-tar batch_001.tar` 在临时盘边下边打进单个无压缩 `.tar` 再一次上传，规避微软 Graph API 限流。
+- **输入与安全鉴权**：`--urls-file` 同时兼容纯文本 URL 列表与 JSON 清单；需要鉴权的上游源站推荐用 `--bearer-file` / `--header-file`（避免 Token 出现在命令行参数中）。
 
 ### 2. `pull` 阶段（回到国内本机直接回拉，不走 CF）
 

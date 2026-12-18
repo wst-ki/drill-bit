@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "drill-bit-transit",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-16",
+  "compatibility_date": "2026-12-18",
   "compatibility_flags": ["nodejs_compat"],
   // Default zero-card setup (`cf-proxy` only): no R2 binding required; `npx wrangler deploy` works out of the box.
   // To also enable `cf-r2` chunk buffering, create the bucket (`npx wrangler r2 bucket create drill-bit-transit`)

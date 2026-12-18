@@ -17,7 +17,30 @@
 
 ---
 
-## 2. 一键部署（默认 `cf-proxy` 免 R2 模式）
+## 2. 方式 1：零 Node.js 部署（推荐新手 — 一键按钮 / 网页复制粘贴）
+
+无需在本机安装 Node.js 或 `wrangler`，直接在浏览器完成免 R2 的 `cf-proxy` 部署：
+
+### 方式 1A：Deploy to Cloudflare 一键部署
+
+<p>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/wst-ki/drill-bit/tree/main/relays/cf-worker/quick-deploy"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" /></a>
+</p>
+
+点击按钮后按引导授权 Cloudflare 账号，完成部署后在 Worker 的 **Settings → Variables and Secrets** 中新增 Secret `TRANSIT_TOKEN`（高强度随机字符串），并在 **Settings → Domains & Routes → Add → Custom Domain** 绑定你在 Cloudflare 托管域名下的子域名（如 `drill.example.com`）。
+
+### 方式 1B：网页复制粘贴 `worker.bundle.js`（4 步搞定）
+
+1. 打开仓库中的单文件纯 JS 构建产物 [worker.bundle.js](worker.bundle.js) 并点击复制全文。
+2. 登录 Cloudflare Dashboard → **Workers & Pages → Create → Create Worker**（ES Module 格式）→ **Deploy** → **Edit code**，全选替换为刚复制的 `worker.bundle.js` 并点击 **Deploy**。
+3. 进入 **Settings → Variables and Secrets**：
+   - 新增 **Secret**：`TRANSIT_TOKEN` = 高强度随机字符串（本机可运行 `openssl rand -base64 32` 生成，不要提交到 Git）；
+   - 新增 **Text**：`ALLOWED_HOSTS` = `*`（或填允许的上游域名白名单，如 `*.amazonaws.com,*.earthdata.nasa.gov`）。
+4. 进入 **Settings → Domains & Routes → Add → Custom Domain**，绑定你自己的子域名（如 `drill.example.com`）。
+
+---
+
+## 3. 方式 2：本地 Wrangler CLI 部署（默认 `cf-proxy` 免 R2 模式）
 
 > 确保本机已安装 Node.js（≥ 18）并通过 `npx wrangler login` 登录你的 Cloudflare 账号。
 
@@ -48,7 +71,7 @@ curl -sS https://your-worker.example.com/health
 
 ---
 
-## 3. 可选：启用 `cf-r2` 分块缓冲
+## 4. 可选：启用 `cf-r2` 分块缓冲
 
 如果你的源站适合分块落 R2 缓冲，可在 Cloudflare 开通 R2 后执行：
 
@@ -65,7 +88,7 @@ curl -sS https://your-worker.example.com/health
 
 ---
 
-## 4. 安全与合规配置说明
+## 5. 安全与合规配置说明
 
 - **Token 校验**：除 `/health` 外的全部接口均要求 `Authorization: Bearer <TRANSIT_TOKEN>`，采用 SHA-256 摘要 + 常量时间比较（`timingSafeEqual`）。
 - **源站白名单（`ALLOWED_HOSTS`）**：默认为 `"*"`（仅允许公开 HTTPS 源站，始终拦截内网/回环/CGNAT/云元数据 IP 与 URL 内嵌账密）。正式长期部署建议改为所需科研数据域名列表，例如：
