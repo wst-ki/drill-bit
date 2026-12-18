@@ -506,6 +506,17 @@ def probe_http_range(
     raise DownloadError("源未返回总大小（Content-Range / Content-Length）")
 
 
+def _safe_print(msg: str, *, stream: object | None = None) -> None:
+    """Print status/progress without crashing on non-UTF-8 consoles such as Windows cp1252."""
+    out = sys.stdout if stream is None else stream
+    try:
+        print(msg, file=out, flush=True)  # type: ignore[arg-type]
+    except UnicodeEncodeError:
+        enc = getattr(out, "encoding", None) or "utf-8"
+        safe_msg = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_msg, file=out, flush=True)  # type: ignore[arg-type]
+
+
 def _retryable_failure(rc: int, status: int) -> bool:
     return status == 429 or status >= 500 or rc in RETRYABLE_CURL_CODES
 
@@ -600,9 +611,8 @@ def run_chunked_download(
                 except _RetryablePartError as exc:
                     if attempt == retries or stop.wait(min(2 ** (attempt + 1), 8)):
                         raise DownloadError(str(exc)) from exc
-                    print(
-                        f"分块 {index + 1}/{len(ranges)} 重试（{attempt + 1}/{retries}）: {exc}",
-                        flush=True,
+                    _safe_print(
+                        f"分块 {index + 1}/{len(ranges)} 重试（{attempt + 1}/{retries}）: {exc}"
                     )
                     continue
 
@@ -619,9 +629,8 @@ def run_chunked_download(
                     pct = (done_bytes / total_size) * 100.0 if total_size else 0.0
                     elapsed = max(time.monotonic() - transfer_started, 0.001)
                     rate_mibps = new_completed_bytes / 1_048_576 / elapsed
-                    print(
-                        f"完成分块 {done_parts}/{len(ranges)} ({pct:.1f}%, {done_bytes / 1_048_576:.1f}/{total_size / 1_048_576:.1f} MiB, {rate_mibps:.1f} MiB/s)",
-                        flush=True,
+                    _safe_print(
+                        f"完成分块 {done_parts}/{len(ranges)} ({pct:.1f}%, {done_bytes / 1_048_576:.1f}/{total_size / 1_048_576:.1f} MiB, {rate_mibps:.1f} MiB/s)"
                     )
                 return
 
