@@ -1,0 +1,23 @@
+{
+  "target_url": "https://github.com/wst-ki/drill-bit/releases/download/v0.3.0/drill-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+  "cf_worker": {
+    "worker_url": "https://your-worker.example.com",
+    "token_file": "~/.config/drill-bit/transit.token",
+    "edge_candidates_file": null,
+    "resolve_ip": null
+  },
+  "openlist": {
+    "base_url": "https://your-openlist.example.com",
+    "username": "admin",
+    "password_file": "~/.config/drill-bit/openlist.pass",
+    "path": "/onedrive/staging/sample.tif"
+  },
+  "onedrive": {
+    "remote": "onedrive:staging/sample.tif",
+    "manifest": null
+  },
+  "datacenter_hosts": [
+    "local=mac-local",
+    "your-ssh-alias=datacenter-linux"
+  ]
+}

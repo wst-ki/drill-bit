@@ -5,7 +5,7 @@
 <h1 align="center">drill-bit（钻头）</h1>
 
 <p align="center">
-  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.3.0-f0cd8f?style=flat-square" alt="Release v0.3.0" /></a>
+  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.3.1-f0cd8f?style=flat-square" alt="Release v0.3.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-48b8d0?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Rust-reqwest%20%2B%20rustls-0d354f?style=flat-square" alt="Rust CLI" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20zero--deps-0d354f?style=flat-square" alt="Python Zero Deps" />
@@ -273,6 +273,7 @@ drill-bit/
 │   ├── logo.svg                # 构成主义科研钻头徽标
 │   ├── benchmark-server-a.svg  # 服务器 A（国内常规机房）实测柱状图
 │   └── benchmark-server-b.svg  # 服务器 B（广州受限出口）实测柱状图
+├── benchmarks/                 # 零 IP / 零凭据模块化公开消融实验套件（内核/Colab/OneDrive/CF/跨机）
 ├── docs/
 │   ├── relay-principles.html   # 离线单页交互式原理与选型图解
 │   └── free-tier-ablation-2026-12.md # 完整双机消融实验与 4.2+ TiB 生产实测报告
