@@ -34,12 +34,14 @@
 我们在**两台网络特征截然不同的国内服务器**上，用同一份公开遥感数据（`Sentinel-2 L2A B04.tif`，**`152.19 MiB`**，源站 AWS `us-west-2`）做了全臂消融实测，并对照真实长期生产链路（`OpenList + Cloudflare` 拉取 GOSAT-2 卫星归档）。**所有成功拉回文件的 SHA-256 与官方源文件逐字节完全一致。**
 
 <p align="center">
-  <img src="assets/benchmark-server-a.svg" alt="服务器 A（国内常规数据中心）各下载方式实测吞吐对比" width="100%" />
+  <img src="assets/benchmark-server-a.svg" alt="图 1a：服务器 A（国内常规数据中心）各下载方式实测吞吐对比" width="100%" />
 </p>
+<p align="center"><sub><b>图 1a｜服务器 A（国内常规数据中心）实测吞吐对比（MiB/s）。</b> 测试对象为公开 Sentinel-2 L2A <code>B04.tif</code>（<code>152.19 MiB</code>，AWS <code>us-west-2</code>）；<code>direct</code> 与 <code>cf-proxy</code> 默认 DNS 在晚高峰均发生停滞/超时；启用自定义域名 + 优选入口 IP 后，零 R2 的 <code>cf-proxy</code> 晚高峰达 <code>22.9 MiB/s</code>、非高峰最高 <code>63.8 MiB/s</code>（所有成功项 SHA-256 逐字节一致）；<code>* OpenList+CF</code> 为 <code>391 MiB</code> GOSAT-2 生产链对照实测。</sub></p>
 
 <p align="center">
-  <img src="assets/benchmark-server-b.svg" alt="服务器 B（广州受限出口机房）各下载方式实测吞吐对比" width="100%" />
+  <img src="assets/benchmark-server-b.svg" alt="图 1b：服务器 B（广州受限出口机房）各下载方式实测吞吐对比" width="100%" />
 </p>
+<p align="center"><sub><b>图 1b｜服务器 B（广州受限出口机房）实测吞吐对比（MiB/s）。</b> 相同 Sentinel-2 测试中 <code>direct</code> 直连与 <code>*.workers.dev</code> 均超时/不可达（<code>0</code>）；所有有域名中转臂均在空载晚高峰顺利拉回并通过 SHA-256 校验（<code>cf-r2</code> <code>4.6 MiB/s</code>，<code>cf-proxy</code> 优选 IP <code>7.4 MiB/s</code>）；<code>* OpenList+CF</code> 柱状展示 <code>4.2+ TiB</code> GOSAT-2 连续生产管线 253 批实测均值（<code>8.9 MiB/s</code>，中位 <code>9.0 MiB/s</code>）与单批峰值（<code>34.9 MiB/s</code>）。</sub></p>
 
 ### 实测得出哪些直接影响选型的结论？
 
