@@ -527,16 +527,8 @@ async fn build_relay(
             Ok(RelayKind::OpenList(ol))
         }
         "colab-rclone" => {
-            let remote = args
-                .rclone_remote
-                .clone()
-                .or(rcfg.rclone_remote)
-                .ok_or_else(|| {
-                    DrillError::Config(
-                        "colab-rclone 需要 --rclone-remote（例如 onedrive:staging）".to_string(),
-                    )
-                })?;
-            Ok(RelayKind::ColabRclone(ColabRcloneRelay::new(&remote)?))
+            let remote = args.rclone_remote.clone().or(rcfg.rclone_remote);
+            Ok(RelayKind::ColabRclone(ColabRcloneRelay::new(remote.as_deref())?))
         }
         other => Err(DrillError::Config(format!("不支持的中转模块: {other}"))),
     }

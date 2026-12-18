@@ -13,6 +13,9 @@ use drill_bit::doctor::{run_doctor, DoctorOptions};
 use drill_bit::edge::{
     probe_edge_candidates, probe_edge_candidates_with_speed, select_best_edge_ip,
 };
+use drill_bit::manifest::{write_manifest, StageManifest, StagedItem};
+use drill_bit::relays::colab_rclone::ColabRcloneRelay;
+use drill_bit::source::{is_rclone_remote_path, load_targets};
 use drill_bit::error::DrillError;
 use drill_bit::relays::cf_proxy::CfProxyRelay;
 use drill_bit::relays::cf_r2::CfR2Relay;
@@ -805,4 +808,56 @@ async fn test_doctor_offline_worker_and_auth() {
     assert_eq!(code_bad, 1);
     assert_eq!(rep_bad["worker"]["auth_ok"], false);
     assert!(!rep_bad.to_string().contains("wrong-secret"));
+}
+
+#[test]
+fn test_rclone_target_parsing_and_relay_path() {
+    assert!(is_rclone_remote_path("onedrive:staging/2026/scene.tif"));
+    assert!(!is_rclone_remote_path("C:/data/test/a.tif"));
+    assert!(!is_rclone_remote_path("https://example.org/a.tif"));
+
+    let hdrs = HashMap::new();
+    let targets = load_targets(Some("onedrive:staging/2026/scene.tif"), None, false, &hdrs).unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].kind, TargetKind::Rclone);
+    assert_eq!(targets[0].source, "onedrive:staging/2026/scene.tif");
+    assert_eq!(targets[0].output_name.as_deref(), Some("scene.tif"));
+
+    assert!(load_targets(Some("C:/data/test/a.tif"), None, false, &hdrs).is_err());
+
+    let tmp = std::env::temp_dir().join(format!("drill-rust-rclone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let manifest = StageManifest::new(
+        "rclone".to_string(),
+        "onedrive:staging".to_string(),
+        vec![StagedItem {
+            source_url: "https://example.org/a.tif".to_string(),
+            staged_path: "onedrive:staging/sub/a.tif".to_string(),
+            output_name: "a.tif".to_string(),
+            size: Some(2048),
+            sha256: Some("abcd".to_string()),
+        }],
+    );
+    let mpath = write_manifest(&tmp.join("staged_manifest.json"), &manifest).unwrap();
+    let loaded = load_targets(None, Some(&mpath), false, &hdrs).unwrap();
+    assert_eq!(loaded[0].kind, TargetKind::Rclone);
+    assert_eq!(loaded[0].source, "onedrive:staging/sub/a.tif");
+
+    let relay = ColabRcloneRelay::new(None).unwrap();
+    assert_eq!(
+        relay.remote_path(&loaded[0]).unwrap(),
+        "onedrive:staging/sub/a.tif"
+    );
+    assert!(relay
+        .remote_path(&SourceTarget {
+            kind: TargetKind::Http,
+            source: "https://example.org/a.tif".to_string(),
+            output_name: None,
+            expected_size: None,
+            expected_sha256: None,
+            headers: HashMap::new(),
+        })
+        .is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
 }

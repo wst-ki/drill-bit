@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 from urllib.parse import urlsplit
 
@@ -15,12 +16,35 @@ class SourceError(Exception):
     """Raised when a download target or source specification is invalid."""
 
 
+_RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+def is_rclone_remote_path(raw: str) -> bool:
+    """Return True if raw looks like an rclone remote path such as 'onedrive:dir/file.tif'."""
+    item = raw.strip()
+    if not item or "://" in item or "\\" in item or "\n" in item or "\r" in item:
+        return False
+    if any(ord(ch) < 32 for ch in item):
+        return False
+    if ":" not in item:
+        return False
+    remote, rest = item.split(":", 1)
+    if not _RCLONE_REMOTE_RE.match(remote):
+        return False
+    # Exclude Windows drive paths like C:/Users/...
+    if len(remote) == 1 and rest.startswith(("/", "\\")):
+        return False
+    if not rest or not rest.lstrip("/"):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class SourceTarget:
     """Single downloadable target supplied by the user."""
 
-    kind: str  # "http" | "openlist"
-    source: str  # HTTPS URL or absolute OpenList path
+    kind: str  # "http" | "openlist" | "rclone"
+    source: str  # HTTPS URL, absolute OpenList path, or rclone remote:path
     output_name: str | None = None
     expected_size: int | None = None
     expected_sha256: str | None = None
@@ -53,12 +77,15 @@ def validate_base_origin(base_url: str, *, allow_http: bool = False, label: str 
 
 
 def infer_output_name(source: str) -> str:
-    """Derive a safe local filename from an HTTP URL or OpenList path."""
+    """Derive a safe local filename from an HTTP URL, OpenList path, or rclone remote path."""
     if source.startswith("/"):
-        name = Path(source).name
+        name = PurePosixPath(source).name
+    elif is_rclone_remote_path(source):
+        _, rest = source.strip().split(":", 1)
+        name = PurePosixPath(rest.rstrip("/")).name
     else:
         parsed = urlsplit(source)
-        name = Path(parsed.path).name
+        name = PurePosixPath(parsed.path).name
     if not name or name in (".", "..") or "/" in name or "\\" in name:
         raise SourceError(f"无法从来源推断安全的文件名，请显式指定输出路径: {source}")
     return name
@@ -142,6 +169,8 @@ def _parse_single_target(raw: str, *, allow_http: bool, headers: dict[str, str])
     item = raw.strip()
     if item.startswith("/"):
         return SourceTarget(kind="openlist", source=item, output_name=infer_output_name(item), headers=headers)
+    if is_rclone_remote_path(item):
+        return SourceTarget(kind="rclone", source=item, output_name=infer_output_name(item), headers=headers)
     url = validate_url(item, allow_http=allow_http)
     return SourceTarget(kind="http", source=url, output_name=infer_output_name(url), headers=headers)
 
@@ -167,6 +196,9 @@ def _parse_json_manifest(raw_text: str, *, allow_http: bool, headers: dict[str, 
         if staged_path and str(staged_path).startswith("/"):
             kind = "openlist"
             src = str(staged_path)
+        elif staged_path and is_rclone_remote_path(str(staged_path)):
+            kind = "rclone"
+            src = str(staged_path).strip()
         elif src_url:
             kind = "http"
             src = validate_url(str(src_url), allow_http=allow_http)

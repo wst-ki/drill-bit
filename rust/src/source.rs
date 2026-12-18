@@ -11,6 +11,37 @@ use crate::error::{DrillError, Result};
 pub enum TargetKind {
     Http,
     OpenList,
+    Rclone,
+}
+
+pub fn is_rclone_remote_path(raw: &str) -> bool {
+    let item = raw.trim();
+    if item.is_empty()
+        || item.contains("://")
+        || item.contains('\\')
+        || item.contains('\n')
+        || item.contains('\r')
+        || item.chars().any(|c| (c as u32) < 32)
+    {
+        return false;
+    }
+    let Some((remote, rest)) = item.split_once(':') else {
+        return false;
+    };
+    let mut chars = remote.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return false;
+    }
+    if remote.len() == 1 && (rest.starts_with('/') || rest.starts_with('\\')) {
+        return false;
+    }
+    !rest.trim_start_matches('/').is_empty()
 }
 
 #[derive(Debug, Clone)]
@@ -72,17 +103,27 @@ pub fn validate_base_origin(raw: &str, allow_http: bool, label: &str) -> Result<
 
 pub fn infer_output_name(source: &str) -> Result<String> {
     let raw_name = if source.starts_with('/') {
-        Path::new(source)
-            .file_name()
-            .and_then(|s| s.to_str())
+        source
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else if is_rclone_remote_path(source) {
+        let (_, rest) = source.trim().split_once(':').unwrap();
+        rest.trim_end_matches('/')
+            .rsplit('/')
+            .next()
             .unwrap_or("")
             .to_string()
     } else {
         let parsed = Url::parse(source)
             .map_err(|_| DrillError::Source(format!("无法解析来源路径: {source}")))?;
-        Path::new(parsed.path())
-            .file_name()
-            .and_then(|s| s.to_str())
+        parsed
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
             .unwrap_or("")
             .to_string()
     };
@@ -209,6 +250,16 @@ fn parse_single_target(
             headers: headers.clone(),
         });
     }
+    if is_rclone_remote_path(item) {
+        return Ok(SourceTarget {
+            kind: TargetKind::Rclone,
+            source: item.to_string(),
+            output_name: Some(infer_output_name(item)?),
+            expected_size: None,
+            expected_sha256: None,
+            headers: headers.clone(),
+        });
+    }
     let url = validate_url(item, allow_http, "URL")?;
     let name = infer_output_name(&url)?;
     Ok(SourceTarget {
@@ -250,8 +301,14 @@ fn parse_json_manifest(
                 size,
                 sha256,
             } => {
-                let (kind, src) = if let Some(sp) = staged_path.filter(|s| s.starts_with('/')) {
-                    (TargetKind::OpenList, sp)
+                let (kind, src) = if let Some(sp) = staged_path.as_ref().filter(|s| s.starts_with('/'))
+                {
+                    (TargetKind::OpenList, sp.clone())
+                } else if let Some(sp) = staged_path
+                    .as_ref()
+                    .filter(|s| is_rclone_remote_path(s))
+                {
+                    (TargetKind::Rclone, sp.trim().to_string())
                 } else if let Some(u) = url.or(source_url) {
                     (TargetKind::Http, validate_url(&u, allow_http, "URL")?)
                 } else {

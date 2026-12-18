@@ -1,6 +1,7 @@
 """Colab + rclone two-stage relay adapter (generates staging bundle & supports local rclone pull)."""
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from ..client import DownloadError, sha256_file
 from ..manifest import StageManifest, StagedItem, write_manifest
-from ..source import SourceTarget
+from ..source import SourceTarget, is_rclone_remote_path
 from .base import ProbeInfo, RelayAdapter
 
 
@@ -89,25 +90,53 @@ def generate_colab_stage_bundle(
 class ColabRcloneRelay(RelayAdapter):
     name = "colab-rclone"
 
-    def __init__(self, *, rclone_remote: str) -> None:
-        if not rclone_remote or ":" not in rclone_remote:
-            raise DownloadError("colab-rclone 需要有效的 rclone remote 路径（如 onedrive:staging）")
-        self.remote = rclone_remote.rstrip("/")
+    def __init__(self, *, rclone_remote: str | None = None) -> None:
+        if rclone_remote is not None:
+            cleaned = rclone_remote.strip()
+            if not cleaned or ":" not in cleaned or cleaned.startswith("-"):
+                raise DownloadError("colab-rclone 需要有效的 rclone remote 路径（如 onedrive:staging）")
+            self.remote: str | None = cleaned.rstrip("/")
+        else:
+            self.remote = None
 
     def _remote_path(self, target: SourceTarget) -> str:
+        if target.kind == "rclone" or is_rclone_remote_path(target.source):
+            return target.source
+        if not self.remote:
+            raise DownloadError(
+                "colab-rclone 需要 --rclone-remote（例如 onedrive:staging）或直接传入 rclone 路径 --target 'onedrive:staging/file.tif'"
+            )
         if target.source.startswith("/"):
             return f"{self.remote}/{Path(target.source).name}"
-        if ":" in target.source and not target.source.startswith(("http://", "https://")):
-            return target.source
         return f"{self.remote}/{target.output_name or 'download.bin'}"
 
     def probe(self, target: SourceTarget) -> ProbeInfo:
+        remote_src = self._remote_path(target)
+        size = target.expected_size
+        if shutil.which("rclone"):
+            proc = subprocess.run(
+                ["rclone", "lsjson", "--stat", remote_src],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
+                raise DownloadError(f"rclone 探测失败（exit {proc.returncode}）: {err_tail}")
+            try:
+                meta = json.loads(proc.stdout)
+            except ValueError as exc:
+                raise DownloadError("rclone lsjson --stat 返回无效 JSON") from exc
+            if isinstance(meta, dict):
+                if meta.get("IsDir"):
+                    raise DownloadError(f"rclone 目标是目录而非文件: {remote_src}")
+                if isinstance(meta.get("Size"), int) and meta["Size"] >= 0:
+                    size = meta["Size"]
         return ProbeInfo(
             relay=self.name,
-            target=self._remote_path(target),
-            size=target.expected_size,
+            target=remote_src,
+            size=size,
             ranged=True,
-            note="rclone remote staging/pull",
+            note="rclone direct remote (OneDrive/GDrive/S3)",
         )
 
     def pull(
@@ -135,16 +164,21 @@ class ColabRcloneRelay(RelayAdapter):
                 "copyto",
                 remote_src,
                 str(dest),
+                "--multi-thread-cutoff",
+                "16M",
                 "--multi-thread-streams",
                 str(concurrency),
                 "--retries",
                 str(max(1, retries + 1)),
+                "--low-level-retries",
+                "5",
             ],
             capture_output=True,
             text=True,
         )
         if proc.returncode != 0:
-            raise DownloadError(f"rclone 拉取失败（exit {proc.returncode}）")
+            err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
+            raise DownloadError(f"rclone 拉取失败（exit {proc.returncode}）: {err_tail}")
         actual_size = dest.stat().st_size
         if target.expected_size is not None and actual_size != target.expected_size:
             raise DownloadError(f"rclone 文件大小不符：期望 {target.expected_size}，实际 {actual_size}")

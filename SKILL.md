@@ -14,7 +14,8 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 | 免费 CF 账号 + 可托管域名（**默认免 R2 · 速度首选**） | **`cf-proxy` + `--edge-race` / `--resolve-ip`** | 纯 Worker Range 透传流式代理，零 R2 存储、免绑卡即可部署；国内常规机房实测 **`19.5–63.8 MiB/s`**，广州受限出口实测 **`7.4 MiB/s`**（直连超时） |
 | 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2` + `--edge-race`** | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 拉取校验 → 立即 `DELETE`；Rust 实测 **`4.6–9.5 MiB/s`**，适合需要 R2 分块缓冲场景 |
 | 仅有免费 CF 账号（无域名） | `*.workers.dev`（不推荐） | 实测在国内多地受限网络均不可达，仅限非受限网络或海外环境 |
-| 有 Colab + OneDrive / Google Drive | **`colab-rclone`** (`stage`) → **`openlist`** / **`colab-rclone`** (`pull`) | 先由 Colab + `rclone` 海外拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名或 `rclone` 回拉（已有 `4.2+ TiB` 生产链实测峰值 `34.9–43.9 MiB/s`） |
+| 有 Colab + OneDrive（**零 CF · 零域名**） | **`colab-rclone`** (`stage` → `pull`) | **OneDrive 直接作为中转站**（国内多网络可直连），无需 CF/域名/OpenList；152 MiB 样本实测 **`8.6 MiB/s`**，支持 `--target 'onedrive:dir/file.tif'` 直接探测与拉取 |
+| 有 Colab + Google Drive / 受限出口 | **`colab-rclone`** (`stage`) → **`openlist`** (`pull`) | 先由 Colab + `rclone` 海外拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名回拉（已有 `4.2+ TiB` 生产链实测峰值 `34.9–43.9 MiB/s`） |
 | 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取（广州受限机长期均值 **`8.9 MiB/s`** / 峰值 `34.9 MiB/s`；常规机房 `43.9 MiB/s`） |
 | GEE 常见下载参考建议（直链 vs 存 Google Drive） | 直链可选 **`cf-proxy`**；存 GD 可选 **`openlist`** | 两种仅为常见参考路线：GEE `getDownloadURL`/GCS 直链较考验用户端带宽，可走 `cf-proxy + --edge-race`；若已用 `Export.toDrive` 存到 Google Drive，GEE 已等价完成 `stage`，通常走 `OpenList + CF` 分块回拉更快（未搭 OpenList 可退回 `--relay colab-rclone` + `rclone`） |
 | 什么都没有（暂未配域名的零起步用户） | 先尝试 **`direct`**，再按需补 Cloudflare 免费链路 | `direct` 保留分块并发与断点续传；若直连超时或断流，引导按免费域名 / Cloudflare 免费层指南逐步接入 `cf-proxy` 或 `colab-rclone` |
@@ -59,15 +60,21 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
    ```
    - 默认 `--chunk-mib auto`（按文件大小与并发度自动选择 `4–128 MiB`，并自动延续旧断点原分块大小；需固定时可传整数如 `--chunk-mib 128`）、`--concurrency 4`（常规带宽大文件可试用 `8`，`≥16` 可能反降）、`--low-speed-limit 1024`、`--low-speed-time 30`。
    - 远程 SSH 跑长任务请使用 `setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin`。
-4. **异步 `stage` + `pull`（Colab + rclone 路线）**：
+4. **异步 `stage` + `pull`（Colab + OneDrive 零 CF 直拉，或转接 OpenList + CF）**：
    ```bash
+   # 1) 生成 Colab 转存任务包（纯 OneDrive 零 CF 路线无需 --openlist-prefix）
    drill stage \
      --list urls.txt \
      --rclone-remote onedrive:remote-sensing-staging \
-     --openlist-prefix /onedrive/remote-sensing-staging \
      --out-dir ./stage-bundle
    ```
-   在 Colab 运行生成的 `drill_stage.py` 产出 `staged_manifest.json` 后，本地运行 `drill pull --list staged_manifest.json`（搭配 `--relay openlist` 或 `--relay colab-rclone`）完成拉取与 SHA-256 核验。
+   在 Colab 运行生成的 `drill_stage.py` 产出 `staged_manifest.json` 后，本机执行：
+   ```bash
+   # 批量按 staged_manifest.json 拉取（或直接单文件 --target 'onedrive:remote-sensing-staging/scene.tif'）
+   drill pull --relay colab-rclone --list staged_manifest.json --concurrency 4 --out-dir ./downloads
+   drill probe --relay colab-rclone --target 'onedrive:remote-sensing-staging/scene.tif'
+   ```
+   若遇 Google Drive（国内不可直连）或受限机房直连 OneDrive 抖动，在 `stage` 时补 `--openlist-prefix /gdrive/...`，下半段改用 `--relay openlist --edge-race` 无缝接力即可。
 5. **OpenList 路径先查询再下载**：
    ```bash
    drill list \

@@ -59,7 +59,20 @@ def stage_one(
     digest = sha256_file(local_file)
 
     remote_dest = f"{remote_dir.rstrip('/')}/{name}"
-    subprocess.run(["rclone", "copyto", str(local_file), remote_dest, "--progress"], check=True)
+    subprocess.run(
+        [
+            "rclone",
+            "copyto",
+            str(local_file),
+            remote_dest,
+            "--retries",
+            "3",
+            "--low-level-retries",
+            "5",
+            "--progress",
+        ],
+        check=True,
+    )
     local_file.unlink(missing_ok=True)
 
     staged_path = (
@@ -114,7 +127,16 @@ def main() -> int:
     }
     args.manifest_out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     subprocess.run(
-        ["rclone", "copyto", str(args.manifest_out), f"{args.remote.rstrip('/')}/{args.manifest_out.name}"],
+        [
+            "rclone",
+            "copyto",
+            str(args.manifest_out),
+            f"{args.remote.rstrip('/')}/{args.manifest_out.name}",
+            "--retries",
+            "3",
+            "--low-level-retries",
+            "5",
+        ],
         check=True,
     )
     print(f"Done. Wrote {args.manifest_out} ({len(items)} items).")

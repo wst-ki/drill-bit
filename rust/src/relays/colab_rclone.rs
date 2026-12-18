@@ -9,7 +9,7 @@ use crate::config::expand_tilde;
 use crate::error::{DrillError, Result};
 use crate::manifest::{write_manifest, StageManifest, StagedItem};
 use crate::relays::ProbeInfo;
-use crate::source::SourceTarget;
+use crate::source::{is_rclone_remote_path, SourceTarget, TargetKind};
 
 const EMBEDDED_DRILL_STAGE_PY: &str = include_str!("../../../relays/colab-rclone/drill_stage.py");
 
@@ -109,46 +109,85 @@ pub fn generate_colab_stage_bundle(
 }
 
 pub struct ColabRcloneRelay {
-    pub remote: String,
+    pub remote: Option<String>,
 }
 
 impl ColabRcloneRelay {
-    pub fn new(rclone_remote: &str) -> Result<Self> {
-        if rclone_remote.is_empty() || !rclone_remote.contains(':') {
-            return Err(DrillError::Download(
-                "colab-rclone 需要有效的 rclone remote 路径（如 onedrive:staging）".to_string(),
-            ));
-        }
-        Ok(Self {
-            remote: rclone_remote.trim_end_matches('/').to_string(),
-        })
+    pub fn new(rclone_remote: Option<&str>) -> Result<Self> {
+        let remote = match rclone_remote {
+            Some(r) => {
+                let cleaned = r.trim();
+                if cleaned.is_empty() || !cleaned.contains(':') || cleaned.starts_with('-') {
+                    return Err(DrillError::Download(
+                        "colab-rclone 需要有效的 rclone remote 路径（如 onedrive:staging）"
+                            .to_string(),
+                    ));
+                }
+                Some(cleaned.trim_end_matches('/').to_string())
+            }
+            None => None,
+        };
+        Ok(Self { remote })
     }
 
-    fn remote_path(&self, target: &SourceTarget) -> String {
+    pub fn remote_path(&self, target: &SourceTarget) -> Result<String> {
+        if target.kind == TargetKind::Rclone || is_rclone_remote_path(&target.source) {
+            return Ok(target.source.clone());
+        }
+        let Some(base) = &self.remote else {
+            return Err(DrillError::Download(
+                "colab-rclone 需要 --rclone-remote（例如 onedrive:staging）或直接传入 rclone 路径 --target 'onedrive:staging/file.tif'"
+                    .to_string(),
+            ));
+        };
         if target.source.starts_with('/') {
             let name = Path::new(&target.source)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("download.bin");
-            return format!("{}/{name}", self.remote);
-        }
-        if target.source.contains(':')
-            && !target.source.starts_with("http://")
-            && !target.source.starts_with("https://")
-        {
-            return target.source.clone();
+            return Ok(format!("{base}/{name}"));
         }
         let name = target.output_name.as_deref().unwrap_or("download.bin");
-        format!("{}/{name}", self.remote)
+        Ok(format!("{base}/{name}"))
     }
 
     pub async fn probe(&self, target: &SourceTarget) -> Result<ProbeInfo> {
+        let remote_src = self.remote_path(target)?;
+        let mut size = target.expected_size;
+        match Command::new("rclone")
+            .args(["lsjson", "--stat", &remote_src])
+            .output()
+        {
+            Ok(out) => {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let snippet: String = stderr.trim().chars().take(300).collect();
+                    return Err(DrillError::Download(format!(
+                        "rclone 探测失败（exit {:?}）: {snippet}",
+                        out.status.code()
+                    )));
+                }
+                let meta: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+                    DrillError::Download("rclone lsjson --stat 返回无效 JSON".to_string())
+                })?;
+                if meta.get("IsDir").and_then(|v| v.as_bool()) == Some(true) {
+                    return Err(DrillError::Download(format!(
+                        "rclone 目标是目录而非文件: {remote_src}"
+                    )));
+                }
+                if let Some(s) = meta.get("Size").and_then(|v| v.as_u64()) {
+                    size = Some(s);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(ProbeInfo {
             relay: "colab-rclone".to_string(),
-            target: self.remote_path(target),
-            size: target.expected_size,
+            target: remote_src,
+            size,
             ranged: true,
-            note: "rclone remote staging/pull".to_string(),
+            note: "rclone direct remote (OneDrive/GDrive/S3)".to_string(),
         })
     }
 
@@ -181,29 +220,35 @@ impl ColabRcloneRelay {
             )));
         }
 
-        let remote_src = self.remote_path(target);
+        let remote_src = self.remote_path(target)?;
         let started = Instant::now();
-        let status = Command::new("rclone")
+        let output_res = Command::new("rclone")
             .args([
                 "copyto",
                 &remote_src,
                 &dest.to_string_lossy(),
+                "--multi-thread-cutoff",
+                "16M",
                 "--multi-thread-streams",
                 &concurrency.to_string(),
                 "--retries",
                 &(retries + 1).max(1).to_string(),
+                "--low-level-retries",
+                "5",
             ])
-            .status()
+            .output()
             .map_err(|_| {
                 DrillError::Download(
                     "本地未安装 rclone；可改用 --relay openlist 经 OpenList+CF 域名拉取，或先安装 rclone"
                         .to_string(),
                 )
             })?;
-        if !status.success() {
+        if !output_res.status.success() {
+            let stderr = String::from_utf8_lossy(&output_res.stderr);
+            let snippet: String = stderr.trim().chars().take(300).collect();
             return Err(DrillError::Download(format!(
-                "rclone 拉取失败（exit {:?}）",
-                status.code()
+                "rclone 拉取失败（exit {:?}）: {snippet}",
+                output_res.status.code()
             )));
         }
 

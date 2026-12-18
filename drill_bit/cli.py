@@ -75,7 +75,7 @@ def _add_common_http_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_source_args(parser: argparse.ArgumentParser) -> None:
     src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--target", default=None, help="单个目标（HTTPS URL 或以 / 开头的 OpenList 路径）")
+    src.add_argument("--target", default=None, help="单个目标（HTTPS URL、OpenList 路径或 rclone 路径如 onedrive:dir/a.tif）")
     src.add_argument("--list", dest="list_file", type=Path, default=None, help="批量 URL 文本或 JSON 清单文件")
     parser.add_argument("--upstream-bearer-file", type=Path, default=None, help="上游源站 Bearer Token 文件")
     parser.add_argument("--upstream-bearer-env", default=None, help="读取上游 Bearer Token 的环境变量名")
@@ -181,8 +181,6 @@ def _build_relay(
 
     if relay_name == "colab-rclone":
         remote = args.rclone_remote or rcfg.get("rclone_remote")
-        if not remote:
-            raise ConfigError("colab-rclone 需要 --rclone-remote（例如 onedrive:staging）")
         return ColabRcloneRelay(rclone_remote=remote)
 
     raise ConfigError(f"不支持的中转模块: {relay_name}")

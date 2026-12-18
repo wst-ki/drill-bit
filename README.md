@@ -49,6 +49,7 @@
 2. **`*.workers.dev` 在国内多地受限网络不可达，`--edge-race` 入口优选很关键**：无自定义域名时 `*.workers.dev` 在两台机多轮实测全部失败；即便绑定了自定义域名，默认 DNS 在常规机房也曾跌到 `< 0.1 MiB/s`，开启 `--edge-race` / `--resolve-ip` 绕过差节点后立刻恢复数十倍吞吐。
 3. **`cf-proxy` 默认比 `cf-r2` 更快、且免开 R2**：`cf-r2` 需要先从源站写入 R2 再回读并即时删除，两段串行实测为 **`4.6–9.5 MiB/s`**；而上游支持 HTTP Range 时，`cf-proxy` 直接流式透传，吞吐高出 **1.6–2.4×**，还不需要开通 R2。
 4. **多 TB 科研生产流水线长期可用**：在广州受限机房上运行 `Colab + rclone -> 网盘 -> OpenList + CF -> drill-bit` 流水线，已连续稳定校验落盘 **超过 4.2 TiB（万余个 HDF5 文件）**，253 个大文件切片批次实测均值 **`8.9 MiB/s`**（中位数 `9.0 MiB/s`、单批峰值 **`34.9 MiB/s`**）；常规机房同架构单文件可达 **`43.9 MiB/s`**。
+5. **零 CF、零域名也可跑通**：对于手头已有 OneDrive（如高校邮箱版）的研究者，**OneDrive 本身即可直接充当中转站**（`Colab + OneDrive + rclone`，全程不走 Cloudflare、无需自定义域名）。在常规机房直连上游 60 秒超时的同文件实测中，纯 `--relay colab-rclone`（4 并发）仅 **`17.7 s`** 拉回并完成 SHA-256 校验（**`8.6 MiB/s`**）。
 
 完整消融数据、实验命令与晚高峰稳定性记录见 [docs/free-tier-ablation-2026-12.md](docs/free-tier-ablation-2026-12.md)。
 
@@ -61,7 +62,7 @@
   HTTP(S) 公开直链    ──┬─► cf-proxy     (零 R2 流式 Range 透传，首选) ──┐
   批量 URL / JSON 清单──┼─► cf-r2        (128 MiB 块, R2≤5 GiB 即删)  ──┼─► Rust / Python 并发引擎
   Bearer/Cookie 源   ──┼─► openlist     (签名 /api/p/ Range 分块)     ──┤   低速熔断 + .drill-parts 续传
-  OpenList 挂载路径   ──┼─► colab-rclone (stage 入盘 → pull 回拉)     ──┤   SHA-256 逐块/整文件校验
+  OpenList / rclone  ──┼─► colab-rclone (OneDrive 直拉或 stage 接力)  ──┤   SHA-256 逐块/整文件校验
                        └─► direct       (无中转多线程直连基线)         ──┘
 ```
 
@@ -71,7 +72,8 @@
 |---|---|---|
 | **免费 CF 账号 + 可托管域名**（**速度首选 · 免绑卡**） | **`cf-proxy`** + `--edge-race` | 部署即用，不经 R2 存储；支持 HTTP Range 并发透传与非 Range 单流透传 |
 | **免费 CF 账号 + 可托管域名 + 已开通 R2** | **`cf-r2`** + `--edge-race` | 每块 `128 MiB`、**R2 峰值驻留默认锁定 ≤ 5 GiB**、拉完校验后立即 `DELETE` 释放配额 |
-| **有 Google Colab + OneDrive / Google Drive** | **`colab-rclone`** (`stage`) → **`openlist`** (`pull`) | 适合上百 GB 到数 TB 数据异步转存；先在海外高带宽写入网盘，再断点回拉 |
+| **有 Google Colab + OneDrive（零 CF / 零域名）** | **`colab-rclone`** (`stage` → `pull`) | **OneDrive 本身自带国内可直连边缘，直接充当中转站**，全程不用 Cloudflare、域名或 OpenList；同文件实测 **`8.6 MiB/s`**，若直连波动可随时将下半段换插为 `openlist` |
+| **有 Google Colab + Google Drive / 受限网络** | **`colab-rclone`** (`stage`) → **`openlist`** (`pull`) | 适合上百 GB 到数 TB 数据异步转存；先在海外高带宽写入网盘，再经 OpenList+CF 断点回拉 |
 | **已有 OpenList + 自定义 CF 域名** | **`openlist`** | 列出目录、获取同源签名直链后多并发分块回拉 |
 | **源站本就国内友好 / 已在海外服务器运行** | **`direct`** | 零云端依赖，直接享受多线程分块、文件锁、低速熔断、断点续传与 SHA-256 校验 |
 | **“我什么都没有，但是想要毕业”** | **第 1 步 `direct` → 第 2 步 `cf-proxy` 或 `colab-rclone`** | ① 先直接用本地 `drill pull --relay direct`（带低速熔断与断点续传，先试试能不能稳下）；② 若直连断流/超时，再只需凑 **1 个免费 CF 账号 + 1 个支持改 NS 托管到 CF 的免费域名**（按 [Worker 部署指南](relays/cf-worker/README.md) 5 分钟搭好免绑卡 `cf-proxy`），或使用免费 Google Colab + 教育/个人网盘走 [Colab+rclone 两阶段路线](relays/colab-rclone/README.md) |
@@ -214,9 +216,15 @@ drill verify --file ./downloads/B04.tif \
 > setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &
 > ```
 
-#### 4. 如果你需要 R2 分块缓冲或 Colab + OpenList 两阶段
+#### 4. 零 CF 纯 OneDrive 中转、R2 分块缓冲与 Colab + OpenList 两阶段
+- **零 CF / 零域名（OneDrive 直接作中转站）**：先生成纯 rclone 任务包在 Colab 转存至 OneDrive，再由本机 `rclone` 多流直拉并校验 SHA-256（也可直接传 `--target 'onedrive:staging/B04.tif'` 探测或拉取）：
+  ```bash
+  drill stage --list urls.txt --rclone-remote onedrive:staging --out-dir ./stage-bundle
+  drill probe --relay colab-rclone --target 'onedrive:staging/B04.tif'
+  drill pull  --relay colab-rclone --target 'onedrive:staging/B04.tif' --concurrency 4 --output ./downloads/B04.tif
+  ```
 - **切换 `cf-r2`**：打开 [relays/cf-worker/wrangler.jsonc.example](relays/cf-worker/wrangler.jsonc.example) 中的 `r2_buckets` 配置并部署，然后把命令行 `--relay cf-proxy` 换成 `--relay cf-r2` 即可（峰值 R2 驻留默认 ≤ `5 GiB`，拉完自动 `DELETE`）。
-- **Colab + rclone + OpenList**：运行 `drill stage --list urls.txt --rclone-remote onedrive:staging --openlist-prefix /onedrive/staging --out-dir ./stage-bundle` 生成转存包，详见 [relays/colab-rclone/README.md](relays/colab-rclone/README.md)。
+- **Colab + rclone + OpenList（适合 Google Drive 或受限出口）**：运行 `drill stage --list urls.txt --rclone-remote gdrive:staging --openlist-prefix /gdrive/staging --out-dir ./stage-bundle` 生成转存包，详见 [relays/colab-rclone/README.md](relays/colab-rclone/README.md)。
 
 #### 5. 初始化本地配置文件（可选，免去每次重复传参）
 ```bash

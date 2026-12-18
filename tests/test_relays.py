@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from drill_bit.client import DownloadError, HttpClient
 from drill_bit.relays.cf_proxy import CfProxyRelay
 from drill_bit.relays.cf_r2 import CfR2Relay
-from drill_bit.relays.colab_rclone import generate_colab_stage_bundle
+from drill_bit.relays.colab_rclone import ColabRcloneRelay, generate_colab_stage_bundle
 from drill_bit.relays.openlist import OpenListRelay
 from drill_bit.source import SourceTarget
 
@@ -341,6 +341,17 @@ class RelayTests(unittest.TestCase):
             plan = json.loads(Path(bundle["stage_plan"]).read_text(encoding="utf-8"))
             self.assertEqual(plan["relay_hint"], "openlist")
             self.assertEqual(plan["items"][0]["staged_path"], "/onedrive/staging/a.tif")
+
+    def test_colab_rclone_relay_accepts_direct_rclone_target_without_remote_arg(self):
+        relay = ColabRcloneRelay(rclone_remote=None)
+        target = SourceTarget(
+            kind="rclone",
+            source="onedrive:staging/sub/scene.tif",
+            output_name="scene.tif",
+        )
+        self.assertEqual(relay._remote_path(target), "onedrive:staging/sub/scene.tif")
+        with self.assertRaises(DownloadError):
+            relay._remote_path(SourceTarget(kind="http", source="https://example.org/a.tif"))
 
 
 if __name__ == "__main__":

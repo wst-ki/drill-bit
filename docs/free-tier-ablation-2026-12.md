@@ -216,3 +216,21 @@ setsid nohup python3 scripts/drill.py pull … --cf-token-file … \
   - **批次中位数 / P90**：`9.04 MiB/s` / `9.85 MiB/s`
   - **实测单批峰值**：**`34.87 MiB/s`**
 - 结合机器 A 与机器 B 实测可见：`cf-proxy + 自定义域名 + 优选 IP` 适合**零配置/免网盘/免 R2 绑卡**的即时直通拉取；而多 TB 长期冷备份流水线采用 **`colab-rclone + OpenList + CF`** 同样能稳定跑穿受限国际出口。
+
+### 10.3 零 Cloudflare 路线对照：OneDrive 直接作中转站（`Colab + OneDrive + rclone`）
+
+为验证完全不经过 Cloudflare、不使用自定义域名也不搭 OpenList 时“OneDrive 直接充当中转站”的实际吞吐与稳定性，在同一国内常规数据中心（机器 A）上于同日（2026-12-18 18:15 UTC 窗口）对同一基准样本 **T1**（Sentinel-2 L2A `B04.tif`，`159,576,011 B` = `152.19 MiB`）使用 Python 版 `drill-bit v0.2.0` 执行了实盘对照：
+
+- **对照组（直连上游 `direct`）**：在机器 A 上直接用 `curl --max-time 60` 拉取 AWS `us-west-2` 源站，60 秒时仅收到 `153,468,032 B` 即发生操作超时（`curl 28`，未能完赛）；
+- **实验组（`--relay colab-rclone`，OneDrive 直拉，零 CF）**：将校验通过的 T1 暂存至 OneDrive 后，分别以 4 并发和 8 并发执行 `drill probe` 与 `drill pull`：
+
+| 并发参数 | `probe` 探测 | 总耗时 (`seconds_this_run`，含 SHA-256) | 端到端有效吞吐 | SHA-256 校验 |
+|---|---|---|---|---|
+| `--concurrency 4` | ✅ `159,576,011 B` | **`17.706 s`** | **`8.595 MiB/s`**（`9.013 MB/s`） | ✅ `a2007842…f660b` 一致 |
+| `--concurrency 8` | ✅ `159,576,011 B` | `19.470 s` | `7.816 MiB/s`（`8.196 MB/s`） | ✅ `a2007842…f660b` 一致 |
+
+- **附加验证**：对 OneDrive 内已存在的 `4.81 GiB`（`5,164,185,600 B`）大型归档对象执行只读 `drill probe --relay colab-rclone`，准确返回字节大小且无异常。
+- **选型启示**：
+  1. **零域名/零 CF 研究者的最佳起步解**：只要有 OneDrive 与基础 `rclone` 授权，不需要任何域名或 Cloudflare 配置就能把“60 秒直连超时”变成 **`~8.6 MiB/s` 稳定落盘**；
+  2. **并发 4 优于 8**：在 `152 MiB` 级文件上，`--concurrency 4` 已吃满 OneDrive 边缘并发，提至 8 反而略增连接建立开销；
+  3. **模块化可升级性**：当后续遇到微软 Graph API 限流（碎小文件）或特定校园网/机房直连 OneDrive 抖动时，只需把下半段切换到 `--relay openlist`（复用 CF 优选入口，机器 A 可达 `43.9 MiB/s`），无需在 Colab 端重新搬运源数据。
