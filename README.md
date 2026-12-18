@@ -81,17 +81,17 @@
 > - **关于 Cloudflare 可托管域名**：需要满足“位于公共后缀列表（PSL）内、且支持将 NS 域名服务器修改为 Cloudflare 分配的地址”。**本项目不做任何具体域名服务商或后缀推荐**——建议自行到 **Bilibili** 搜索关键词 **`cloudflare托管`**、**`免费域名`**，参考最新实测可用的获取方法。
 > - **关于开通 R2 所需的银行卡**：开通 Cloudflare R2 通常需要绑定国际信用卡以完成账号验证（信用卡注册或申请本身通常免费，R2 免费层每月提供 10 GB 存储、100 万次 Class A / 1000 万次 Class B 操作且免出流量费）。**本项目不做任何办卡或消费建议**；即使不绑卡、不开通 R2，也完全可以使用默认零 R2 的 **`cf-proxy`** 模式（且实测下载速度更快）。
 
-### 典型场景：Google Earth Engine (GEE) 两种下载方式怎么接？
+### 典型场景：Google Earth Engine (GEE) 两种下载方式参考建议
 
-GEE 用户日常通常有两条导出/拉取路径，刚好对应 `drill-bit` 中两条无需 VPN 的加速模块：
+> **说明**：以下两种对接路径仅为结合常见 GEE 使用习惯整理的**参考建议**，并非唯一或强制做法；你完全可以按自己的 GEE 导出配额、本地网络和网盘条件自由选用或组合。
 
-1. **方式 1：GEE 直接下载（`getDownloadURL` / `geemap` / `computePixels` 或 GCS 导出直链）**
-   - 直接由用户端跨洋拉取，**非常考验本地国际带宽与代理稳定性**，还常受单次直链体积上限约束（通常需切片后再批量拿临时 URL）。
-   - **接入方式**：把直链或切片 URL 列表交给 **`--relay cf-proxy` + 自定义域名 + `--edge-race`**（零 R2、免绑卡），把跨洋抓包卸载到海外 CF 边缘节点，本机享受并发分块、低速熔断与断点续传。
+1. **思路 A：GEE 直接下载（`getDownloadURL` / `geemap` / `computePixels` 或 GCS 导出直链）**
+   - 直接由用户端跨洋拉取，**比较考验本地国际带宽与网络稳定性**，且常受单次直链体积上限约束（多需切片后批量拿到临时 URL）。
+   - **参考接法**：可将直链或切片 URL 列表交给 **`--relay cf-proxy` + 自定义域名 + `--edge-race`**（零 R2、免绑卡），把跨洋抓包分担给海外 CF 边缘节点，本机获得并发分块、低速熔断与断点续传能力。
 
-2. **方式 2：GEE 导出到 Google Drive（`Export.image.toDrive` / `Export.table.toDrive`，大批量影像首选）**
-   - GEE 云端会在 Google 内部高速把几十 GB 至数 TB 的 GeoTIFF 写入你的 Google Drive——**等于 GEE 已经替你完成了两阶段里的 `stage`（入盘）步骤**，不需要再过一层 Colab 搬运。
-   - **为什么走 `OpenList + CF 自定义域名` 最快**：浏览器直接从 Google Drive 下载大文件常走单连接、易在百 MB/数 GB 处断流；而把 Google Drive 挂载进 OpenList（绑定自定义 CF 域名）后，经 **`drill list` + `drill pull --relay openlist --edge-race`** 走 `128 MiB` 并发分块断点回拉，复用的就是上文 **4.2+ TiB GOSAT-2 生产链同款下半段高速通道**（实测广州受限机长期均值 `8.9 MiB/s` / 峰值 `34.9 MiB/s`，常规机房 `43.9 MiB/s`）：
+2. **思路 B：GEE 导出到 Google Drive（`Export.image.toDrive` / `Export.table.toDrive`，大批量影像常见方案）**
+   - GEE 云端会在 Google 内部把几十 GB 至数 TB 的 GeoTIFF 写入你的 Google Drive——**等于 GEE 已经代为完成了两阶段里的 `stage`（入盘）步骤**，不再需要再用 Colab 搬运一次。
+   - **为什么推荐走 `OpenList + CF 自定义域名`**：浏览器直接从 Google Drive 下载大文件常走单连接、易在百 MB/数 GB 处断流；如你手头已有 OpenList（挂载 Google Drive 并绑定自定义 CF 域名），经 **`drill list` + `drill pull --relay openlist --edge-race`** 以 `128 MiB` 分块并发断点回拉通常较快，复用的就是上文 **4.2+ TiB GOSAT-2 生产链同款下半段通道**（实测广州受限机长期均值 `8.9 MiB/s` / 峰值 `34.9 MiB/s`，常规机房 `43.9 MiB/s`）：
      ```bash
      # 1) 先核对 Google Drive 在 OpenList 中的挂载目录，避免猜路径
      drill list --base-url https://your-openlist.example.com --password-file ~/.config/drill-bit/openlist.pass --path '/gdrive/GEE_Exports'

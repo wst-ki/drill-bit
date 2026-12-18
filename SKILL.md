@@ -16,7 +16,7 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 | 仅有免费 CF 账号（无域名） | `*.workers.dev`（不推荐） | 实测在国内多地受限网络均不可达，仅限非受限网络或海外环境 |
 | 有 Colab + OneDrive / Google Drive | **`colab-rclone`** (`stage`) → **`openlist`** / **`colab-rclone`** (`pull`) | 先由 Colab + `rclone` 海外拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名或 `rclone` 回拉（已有 `4.2+ TiB` 生产链实测峰值 `34.9–43.9 MiB/s`） |
 | 已有 OpenList 实例（含自定义 CF 域名） | **`openlist`** | 校验同源签名 `/api/p/` 或 `/p/` 链接，Range 206 并发分块拉取（广州受限机长期均值 **`8.9 MiB/s`** / 峰值 `34.9 MiB/s`；常规机房 `43.9 MiB/s`） |
-| GEE 双模式下载（直接导出 vs 存 Google Drive） | 直链用 **`cf-proxy`**；已存 GD 用 **`openlist`** | GEE `getDownloadURL`/GCS 直链考验用户端带宽，走 `cf-proxy + --edge-race`；若用 `Export.toDrive` 导出到 Google Drive，GEE 已等价完成 `stage`，直接走 `OpenList + CF` 分块回拉最快（未搭 OpenList 可退回 `--relay colab-rclone` + `rclone`） |
+| GEE 常见下载参考建议（直链 vs 存 Google Drive） | 直链可选 **`cf-proxy`**；存 GD 可选 **`openlist`** | 两种仅为常见参考路线：GEE `getDownloadURL`/GCS 直链较考验用户端带宽，可走 `cf-proxy + --edge-race`；若已用 `Export.toDrive` 存到 Google Drive，GEE 已等价完成 `stage`，通常走 `OpenList + CF` 分块回拉更快（未搭 OpenList 可退回 `--relay colab-rclone` + `rclone`） |
 | 什么都没有（暂未配域名的零起步用户） | 先尝试 **`direct`**，再按需补 Cloudflare 免费链路 | `direct` 保留分块并发与断点续传；若直连超时或断流，引导按免费域名 / Cloudflare 免费层指南逐步接入 `cf-proxy` 或 `colab-rclone` |
 
 > **中立前置条件提示**：
