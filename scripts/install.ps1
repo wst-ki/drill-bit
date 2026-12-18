@@ -6,7 +6,7 @@ Install the prebuilt Rust `drill.exe` CLI binary from wst-ki/drill-bit GitHub Re
 irm https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-.\install.ps1 -Version v0.3.0 -AddToPath
+.\install.ps1 -Version v0.3.1 -AddToPath
 #>
 [CmdletBinding()]
 param(

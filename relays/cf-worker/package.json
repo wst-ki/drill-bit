@@ -1,6 +1,6 @@
 {
   "name": "drill-bit-cf-worker",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
