@@ -11,9 +11,19 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B%20zero--deps-0d354f?style=flat-square" alt="Python Zero Deps" />
   <a href="https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" /></a>
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/wst-ki/drill-bit/tree/main/relays/cf-worker/quick-deploy"><img src="https://img.shields.io/badge/Deploy_to-Cloudflare_Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Deploy to Cloudflare Workers" /></a>
+  <a href="https://www.bilibili.com/video/BV1y7ULzdEf2/"><img src="https://img.shields.io/badge/Bilibili-4K%E8%AF%A6%E8%A7%A3-fb7299?style=flat-square&logo=bilibili&logoColor=white" alt="Bilibili 4K Video BV1y7ULzdEf2" /></a>
 </p>
 
 > 面向科研与遥感用户的**模块化大规模数据获取框架与独立 Agent Skill**：不用传统 VPN，通过 **数据源层 → 中转站层 → 用户端层** 的自由组合，将分散在不同网络条件下的 **Cloudflare Workers / R2**、**OpenList**、**Colab + rclone** 与**高并发分块断点引擎**统一起来，让不同基础条件的研究者都能用同一套流程把海外数据稳定、逐字节校验地拉回本地。
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1y7ULzdEf2/">
+    <img src="assets/bilibili-cover.jpg" alt="观看 B 站 4K 原理详解视频（BV1y7ULzdEf2）" width="84%" />
+  </a>
+</p>
+<p align="center">
+  <b>▶ 3 分 34 秒 4K 原理详解视频</b>：<a href="https://www.bilibili.com/video/BV1y7ULzdEf2/">前往 Bilibili 观看（BV1y7ULzdEf2）</a> · 离线交互图解见 <a href="docs/relay-principles.html">docs/relay-principles.html</a>
+</p>
 
 ---
 
@@ -271,6 +281,7 @@ drill-bit/
 ├── SKILL.md                    # AI Agent Skill 规范入口
 ├── assets/
 │   ├── logo.svg                # 构成主义科研钻头徽标
+│   ├── bilibili-cover.jpg      # B 站 4K 原理详解视频封面（点击直达）
 │   ├── benchmark-server-a.svg  # 服务器 A（国内常规机房）实测柱状图
 │   └── benchmark-server-b.svg  # 服务器 B（广州受限出口）实测柱状图
 ├── benchmarks/                 # 零 IP / 零凭据模块化公开消融实验套件（内核/Colab/OneDrive/CF/跨机）
