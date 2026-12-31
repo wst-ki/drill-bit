@@ -68,7 +68,16 @@ jobs:
           diff -u <(printf '%s\n' "${files[@]}" | sort) <(cut -c67- SHA256SUMS.txt)
           sha256sum --strict -c SHA256SUMS.txt
           [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$TESTED_SHA" ]]
-          gh release create "$TAG" --verify-tag --title "drill-bit $TAG" --notes-from-tag \
+          # This job only downloads CI artifacts. There is no local Git checkout.
+          annotation=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" \
+            --jq 'select(.object.type == "tag") | .object.sha')
+          notes=(--generate-notes)
+          if [[ -n "$annotation" ]]; then
+            gh api "repos/$GH_REPO/git/tags/$annotation" --jq .message > "$RUNNER_TEMP/notes.md"
+            test -s "$RUNNER_TEMP/notes.md"
+            notes=(--notes-file "$RUNNER_TEMP/notes.md")
+          fi
+          gh release create "$TAG" --verify-tag --title "drill-bit $TAG" "${notes[@]}" \
             "${files[@]}" SHA256SUMS.txt
 
   install:
