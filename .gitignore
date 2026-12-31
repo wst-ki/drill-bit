@@ -9,11 +9,28 @@ credentials*.json
 secrets/
 token.json
 *_token.json
+*.token
+openlist.pass
+config.json
+pull.json
+rclone.conf
 .dev.vars
 # Real worker deployment config (contains private custom domain); commit wrangler.jsonc.example only
 relays/cf-worker/wrangler.jsonc
 
 # Machine-local, runtime outputs, and build artifacts
+.drill-parts/
+.*.drill-parts/
+drill-stage-bundle/
+stage-bundle/
+stage_plan.json
+staged_manifest.json
+failed_manifest.json
+failed_manifest.*.json
+failed_stage.json
+failed_stage.*.json
+RUN_IN_COLAB.md
+urls.txt
 .local/
 .archify/
 scratch/

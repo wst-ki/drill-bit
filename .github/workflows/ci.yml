@@ -5,49 +5,139 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  python-and-hygiene:
+  clients:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Run Python unit tests
-        run: python -m unittest discover -s tests -v
-      - name: Check public repository hygiene
-        run: python scripts/check_public_hygiene.py
-
-  rust-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
       - name: Run Rust integration tests
         working-directory: rust
-        run: cargo test --verbose
-
-  worker-typecheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install Worker dependencies and typecheck
-        working-directory: relays/cf-worker
+        run: cargo test --locked
+      - name: Install rclone for local transfers
+        if: runner.os == 'Linux'
         run: |
-          npm install --no-audit --no-fund
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y rclone
+      - name: Test Python and cross-client transfers
+        env:
+          DRILL_RUST_BIN: ${{ runner.os == 'Windows' && 'rust/target/debug/drill.exe' || 'rust/target/debug/drill' }}
+          PYTHONUTF8: '1'
+        run: python -m unittest discover -s tests -v
+      - name: Check public repository hygiene
+        if: runner.os == 'Linux'
+        run: python scripts/check_public_hygiene.py
+      - uses: actions/setup-node@v7
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: relays/cf-worker/package-lock.json
+      - name: Check Worker bundles and run local workerd with both clients
+        if: runner.os == 'Linux'
+        working-directory: relays/cf-worker
+        env:
+          DRILL_RUST_BIN: ../../rust/target/debug/drill
+        run: |
+          npm ci --no-audit --no-fund
           npm run check
           npm run check:bundle
+          npm test
+          npm run test:runtime
+
+  wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.9'
+      - name: Install the wheel built from the sdist and check bundled templates
+        env:
+          DRILL_NO_DEFAULT_CONFIG: '1'
+        run: |
+          python -m pip install build
+          python -m build --outdir "$RUNNER_TEMP/dist"
+          python -m pip install --no-deps "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          drill --version
+          drill init-config --output config.json
+          drill stage --rclone-remote 'drive:a b' --target https://example.org/a.tif --out-dir bundle
+          cmp "$GITHUB_WORKSPACE/config.example.json" config.json
+          cmp "$GITHUB_WORKSPACE/relays/colab-rclone/drill_stage.py" bundle/drill_stage.py
+          python bundle/drill_stage.py --help
+          cd "$RUNNER_TEMP/dist"
+          sha256sum *.whl *.tar.gz > python.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-python
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+
+  packages:
+    needs: wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: release-${{ matrix.target }}
+      - name: Build native release binary
+        working-directory: rust
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          build_home="${USERPROFILE:-$HOME}"
+          cargo_home="${CARGO_HOME:-$build_home/.cargo}"
+          printf -v remap '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=$build_home=build-home" \
+            "--remap-path-prefix=$cargo_home=cargo" \
+            "--remap-path-prefix=$GITHUB_WORKSPACE=source"
+          export CARGO_ENCODED_RUSTFLAGS="$remap"
+          cargo build --locked --release --target ${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-python
+          path: python-dist
+      - name: Install native archive and Wheel, download, verify and detect corruption
+        env:
+          PYTHONUTF8: '1'
+        run: python scripts/release_smoke.py --target ${{ matrix.target }} --python-dist python-dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error

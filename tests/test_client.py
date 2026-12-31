@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import io
 import json
 import re
 import tempfile
@@ -9,13 +10,16 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from drill_bit.client import (
     DownloadError,
     HttpClient,
     _ProgressTracker,
     _RetryablePartError,
+    bounded_map,
     choose_adaptive_chunk_mib,
+    publish_file,
     resolve_chunk_mib,
     run_chunked_download,
 )
@@ -60,6 +64,57 @@ def _start_range_server(payload: bytes, *, support_range: bool = True):
 
 
 class ClientEngineTests(unittest.TestCase):
+    def test_write_failure_is_not_saved_as_partial_progress(self):
+        class NoSpace(io.BytesIO):
+            def flush(self):
+                raise OSError("no space left")
+
+        payload = b"bounded-response"
+        srv, base = _start_range_server(payload)
+        try:
+            client = HttpClient(engine="stdlib", allow_http=True)
+            with patch.object(Path, "open", return_value=NoSpace()):
+                with self.assertRaisesRegex(DownloadError, "本地文件写入失败"):
+                    client.request(base, target=Path("unused"), target_offset=0,
+                                   byte_range=f"0-{len(payload)-1}", max_bytes=len(payload))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_publish_never_replaces_a_concurrent_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pending"
+            dest = Path(tmp) / "final"
+            src.write_bytes(b"verified")
+            dest.write_bytes(b"other writer")
+            with self.assertRaises(DownloadError):
+                publish_file(src, dest)
+            self.assertEqual(dest.read_bytes(), b"other writer")
+            self.assertEqual(src.read_bytes(), b"verified")
+            with patch("drill_bit.client._rename_exclusive", return_value=False):
+                with self.assertRaises(DownloadError):
+                    publish_file(src, dest)
+                self.assertEqual(dest.read_bytes(), b"other writer")
+
+    def test_scheduler_stops_consuming_input_on_failure(self):
+        submitted = []
+        stop = threading.Event()
+
+        def stream():
+            for idx in range(1000):
+                submitted.append(idx)
+                yield idx
+
+        def worker(idx):
+            if idx == 0:
+                stop.set()
+                raise DownloadError("failed")
+            stop.wait(2)
+
+        with self.assertRaisesRegex(DownloadError, "failed"):
+            list(bounded_map(worker, stream(), 3, stop))
+        self.assertLessEqual(len(submitted), 3)
+
     def test_direct_chunked_curl_and_stdlib(self):
         payload = (b"REMOTE_SENSING_BAND_DATA_" * 120_000)[: 2 * 1024 * 1024 + 12345]
         expected_sha = hashlib.sha256(payload).hexdigest()

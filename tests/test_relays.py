@@ -4,7 +4,11 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import re
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -22,7 +26,8 @@ from drill_bit.source import SourceTarget
 def _start_mock_cf_worker(upstream_payload: bytes, *, support_range: bool = True, token: str = "secret-tok"):
     r2_store: dict[str, bytes] = {}
     lock = threading.Lock()
-    stats = {"max_inflight_parts": 0, "deleted_parts": 0, "deleted_jobs": 0, "seen_upstream_headers": []}
+    stats = {"max_inflight_parts": 0, "deleted_parts": 0, "deleted_jobs": 0, "seen_upstream_headers": [],
+             "plans": 0, "writes": 0, "delete_attempts": 0}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -48,20 +53,21 @@ def _start_mock_cf_worker(upstream_payload: bytes, *, support_range: bool = True
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/transfer":
+                stats["plans"] += 1
                 if body.get("upstream_headers"):
                     stats["seen_upstream_headers"].append(body["upstream_headers"])
                 job = {"u": body["url"], "c": int(body.get("chunk_size_mb", 128)) * 1024 * 1024}
                 jid = base64.urlsafe_b64encode(json.dumps(job).encode()).decode().rstrip("=")
-                self._send_json(
-                    {
-                        "job_id": jid,
-                        "url": job["u"],
-                        "size": len(upstream_payload),
-                        "ranged": support_range,
-                        "chunk_size": job["c"],
-                        "parts": (len(upstream_payload) + job["c"] - 1) // job["c"],
-                    }
-                )
+                plan = {
+                    "job_id": jid, "url": job["u"], "size": len(upstream_payload),
+                    "ranged": support_range, "chunk_size": job["c"],
+                    "parts": (len(upstream_payload) + job["c"] - 1) // job["c"],
+                }
+                if stats.get("fault") == "parts":
+                    plan["parts"] += 1
+                if stats.get("fault") == "version":
+                    plan["http_validator"] = {"header": "etag", "value": f'"v{stats["plans"]}"'}
+                self._send_json(plan)
                 return
 
             m = re.match(r"^/transfer/([A-Za-z0-9_-]+)/part/(\d+)$", self.path)
@@ -78,6 +84,7 @@ def _start_mock_cf_worker(upstream_payload: bytes, *, support_range: bool = True
                 key = f"{jid}/{part:06d}"
                 with lock:
                     r2_store[key] = chunk
+                    stats["writes"] += 1
                     stats["max_inflight_parts"] = max(stats["max_inflight_parts"], len(r2_store))
                 self._send_json({"part": part, "size": len(chunk), "stored": True})
                 return
@@ -118,10 +125,16 @@ def _start_mock_cf_worker(upstream_payload: bytes, *, support_range: bool = True
                 if chunk is None:
                     self._send_json({"error": "missing"}, 404)
                     return
+                if stats.get("fault") == "interrupt":
+                    stats["get_started"].set()
+                    stats["release_get"].wait(8)
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(chunk)))
                 self.end_headers()
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             self._send_json({"error": "not found"}, 404)
 
@@ -131,6 +144,10 @@ def _start_mock_cf_worker(upstream_payload: bytes, *, support_range: bool = True
             m = re.match(r"^/transfer/([A-Za-z0-9_-]+)/part/(\d+)$", self.path)
             if m:
                 key = f"{m.group(1)}/{int(m.group(2)):06d}"
+                stats["delete_attempts"] += 1
+                if stats.get("fault") == "delete":
+                    self._send_json({"error": "temporarily unavailable"}, 503)
+                    return
                 with lock:
                     if key in r2_store:
                         del r2_store[key]
@@ -175,6 +192,7 @@ def _start_mock_openlist(payload: bytes):
                 }
             elif self.path == "/api/fs/get":
                 p = body["path"]
+                self.server.metadata_calls += 1
                 res = {
                     "code": 200,
                     "data": {
@@ -185,6 +203,12 @@ def _start_mock_openlist(payload: bytes):
                         "raw_url": f"/p{p}?sign=abc123",
                     },
                 }
+                if self.server.mode == "bad-json-shape":
+                    res = []
+                elif self.server.mode == "metadata-change" and self.server.metadata_calls > 1:
+                    res["data"]["modified"] = "2026-12-17T00:00:00Z"
+                elif self.server.mode == "size-mismatch":
+                    res["data"]["size"] += 1
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -201,22 +225,142 @@ def _start_mock_openlist(payload: bytes):
                 self.send_response(403)
                 self.end_headers()
                 return
+            self.server.data_requests.append((self.headers.get("Range"), self.headers.get("If-Match"),
+                                              self.headers.get("Authorization")))
+            if self.server.mode in ("single", "metadata-change"):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("ETag", '"v1"')
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             m = re.match(r"^bytes=(\d+)-(\d+)$", self.headers.get("Range") or "")
             start, end = int(m.group(1)), min(int(m.group(2)), len(payload) - 1)
             chunk = payload[start : end + 1]
+            changed = start > 0 and self.server.mode == "etag-change"
             self.send_response(206)
+            self.send_header("ETag", '"v2"' if changed else '"v1"')
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
             self.send_header("Content-Length", str(len(chunk)))
             self.end_headers()
-            self.wfile.write(chunk)
+            try:
+                self.wfile.write(b"x" * len(chunk) if changed else chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.mode = "normal"
+    srv.data_requests = []
+    srv.metadata_calls = 0
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
 class RelayTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_sigint_drains_r2_before_exit(self):
+        root = Path(__file__).resolve().parents[1]
+        clients = {"python": [sys.executable, str(root / "scripts/drill.py"), "pull", "--engine", "stdlib"]}
+        if os.environ.get("DRILL_RUST_BIN"):
+            clients["rust"] = [str(Path(os.environ["DRILL_RUST_BIN"]).resolve()), "pull"]
+        for name, client in clients.items():
+            for batch in (False, True):
+                with self.subTest(client=name, batch=batch):
+                    self._check_sigint(client, batch)
+
+    def _check_sigint(self, client, batch):
+        srv, url, store, stats = _start_mock_cf_worker(b"R" * (2 * 1024 * 1024))
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        stats.update(fault="interrupt", get_started=threading.Event(), release_get=threading.Event())
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "scene.tif"
+            # Keep another part queued on the R2 space budget while the first GET is blocked.
+            command = [*client, "--relay", "cf-r2", "--worker-url", url, "--no-edge-race",
+                       "--allow-http", "--concurrency", "2", "--max-inflight-gib", "0.0009765625",
+                       "--chunk-mib", "1", "--retries", "0"]
+            if batch:
+                listing = Path(tmp) / "urls.txt"
+                listing.write_text("https://example.org/scene.tif\nhttps://example.org/b.tif\nhttps://example.org/c.tif\n")
+                command += ["--list", str(listing), "--out-dir", tmp, "--file-concurrency", "2"]
+            else:
+                command += ["https://example.org/scene.tif", "--output", str(dest)]
+            env = dict(os.environ, DRILL_CF_TOKEN="secret-tok", DRILL_NO_DEFAULT_CONFIG="1",
+                       NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            with subprocess.Popen(command, cwd=tmp, env=env, encoding="utf-8",
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    self.assertTrue(stats["get_started"].wait(8))
+                    self.assertEqual(len(store), 1)
+                    proc.send_signal(signal.SIGINT)
+                    # Keep the response on hold until the CLI acknowledges the interrupt.
+                    acknowledged = threading.Event()
+                    def read_notice():
+                        for line in proc.stderr:
+                            if "中断" in line:
+                                acknowledged.set()
+                                return
+                    reader = threading.Thread(target=read_notice, daemon=True)
+                    reader.start()
+                    self.assertTrue(acknowledged.wait(5))
+                    reader.join(timeout=1)
+                    stats["release_get"].set()
+                    stdout, stderr = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 130, (stdout, stderr))
+                finally:
+                    stats["release_get"].set()
+                    if proc.poll() is None:
+                        proc.kill()
+            self.assertFalse(list(Path(tmp).glob("*.tif")))
+            self.assertEqual((stats["writes"], stats["deleted_parts"], stats["deleted_jobs"]), (1, 1, 1))
+            self.assertEqual(len(store), 0)
+            resumed = subprocess.run(command, cwd=tmp, env=env, capture_output=True, timeout=12)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            report = json.loads(resumed.stdout)
+            items = report["completed"] if batch else [report]
+            self.assertEqual(len(items), 3 if batch else 1)
+            self.assertEqual(sum(it["resumed_bytes"] for it in items), 1024 * 1024)
+            self.assertEqual(len(store), 0)
+
+    def test_r2_clients_fail_closed_and_sweep_unconfirmed_parts(self):
+        payload = b"R" * (2 * 1024 * 1024)
+        srv, url, store, stats = _start_mock_cf_worker(payload)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        root = Path(__file__).resolve().parents[1]
+        clients = {s: [sys.executable, str(root / "scripts/drill.py"), "pull", "--engine", s]
+                   for s in ("stdlib", "curl")}
+        if os.environ.get("DRILL_RUST_BIN"):
+            clients["rust"] = [str(Path(os.environ["DRILL_RUST_BIN"]).resolve()), "pull"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for client, cmd in clients.items():
+                for fault, chunk, plans in (("parts", "1", 1), ("version", "auto", 2),
+                                            ("oversize", "2", 1), ("delete", "1", 1)):
+                    with self.subTest(client=client, fault=fault):
+                        stats.update(fault=fault, writes=0, plans=0, deleted_jobs=0, delete_attempts=0)
+                        out = Path(tmp) / f"{client}-{fault}.bin"
+                        result = subprocess.run(
+                            [*cmd, "--relay", "cf-r2", "--worker-url", url, "--no-edge-race", "--allow-http",
+                             "--max-inflight-gib", "0.0009765625", "--concurrency", "2", "--chunk-mib", chunk,
+                             "--retries", "0", "https://example.org/scene.bin", "--output", str(out)],
+                            cwd=tmp, encoding="utf-8", capture_output=True, timeout=15,
+                            env=dict(os.environ, DRILL_CF_TOKEN="secret-tok", DRILL_NO_DEFAULT_CONFIG="1",
+                                     PYTHONUTF8="1", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1"),
+                        )
+                        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertNotIn("panicked", result.stderr)
+                        self.assertEqual(stats["plans"], plans, result.stderr)
+                        self.assertEqual(stats["writes"], int(fault == "delete"))
+                        self.assertEqual(stats["delete_attempts"], 2 if fault == "delete" else 0)
+                        self.assertEqual(stats["deleted_jobs"], int(fault == "delete"))
+                        self.assertFalse(out.exists())
+                        self.assertFalse(store)
+
     def test_cf_r2_sliding_window_and_immediate_delete(self):
         # 3.2 MiB payload -> 4 chunks at 1 MiB; cap R2 inflight to ~2 MiB (max 2 parts)
         payload = (b"LANDSAT8_SCENE_" * 250_000)[: 3 * 1024 * 1024 + 200_000]
@@ -298,6 +442,50 @@ class RelayTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_openlist_signed_data_and_metadata_must_agree(self):
+        payload = b"A" * (1024 * 1024 + 128)
+        server, url = _start_mock_openlist(payload)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        script = str(Path(__file__).resolve().parents[1] / "scripts" / "drill.py")
+        clients = {s: [sys.executable, script] for s in ("stdlib", "curl")}
+        if os.environ.get("DRILL_RUST_BIN"):
+            clients["rust"] = [str(Path(os.environ["DRILL_RUST_BIN"]).resolve())]
+        with tempfile.TemporaryDirectory() as tmp:
+            token = Path(tmp) / "fixture.token"
+            token.write_text("fixture-private-value\n")
+            for name, cmd in clients.items():
+                for mode in ("single", "normal", "metadata-change", "etag-change", "size-mismatch", "bad-json-shape"):
+                    with self.subTest(client=name, mode=mode):
+                        server.mode, server.metadata_calls = mode, 0
+                        server.data_requests.clear()
+                        out = Path(tmp) / f"{name}-{mode}.bin"
+                        common = ["--relay", "openlist", "--base-url", url, "--allow-http", "--no-edge-race",
+                                  "--token-file", str(token), "--target", "/drive/scene.bin"]
+                        if name != "rust":
+                            common += ["--engine", name]
+                        env = dict(os.environ, DRILL_NO_DEFAULT_CONFIG="1", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+                        if mode == "single":
+                            probe = subprocess.run([*cmd, "probe", *common], env=env, capture_output=True, timeout=10)
+                            self.assertEqual(probe.returncode, 0, probe.stderr)
+                            self.assertFalse(json.loads(probe.stdout)["ranged"])
+                            server.data_requests.clear()
+                        proc = subprocess.run([*cmd, "pull", *common, "--output", str(out), "--retries", "0",
+                                               "--chunk-mib", "1", "--concurrency", "1"],
+                                              env=env, capture_output=True, timeout=12)
+                        self.assertNotIn(b"Traceback", proc.stderr)
+                        self.assertNotIn(b"abc123", proc.stdout + proc.stderr)
+                        self.assertNotIn(b"fixture-private-value", proc.stdout + proc.stderr)
+                        self.assertTrue(all(auth is None for _, _, auth in server.data_requests))
+                        if mode in ("normal", "single"):
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertEqual(out.read_bytes(), payload)
+                            self.assertEqual(server.data_requests[0][:2], ("bytes=0-0", None))
+                            self.assertTrue(all(tag == '"v1"' for _, tag, _ in server.data_requests[1:]))
+                        else:
+                            self.assertEqual(proc.returncode, 1, proc.stdout)
+                            self.assertFalse(out.exists())
 
     def test_openlist_relay_list_and_pull(self):
         payload = b"OPENLIST_DATA_" * 95_000

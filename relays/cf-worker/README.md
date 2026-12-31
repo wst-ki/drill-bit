@@ -2,7 +2,7 @@
 
 本目录提供一套可一键部署的 Cloudflare Worker 中转站模板，同时支持：
 - **`cf-proxy`（默认，无需 R2，免绑卡）**：仅用 Cloudflare Workers 做 HTTP Range 流式透传，无需开通 R2、不占用存储额度，实测吞吐显著高于 R2 两段式（配合自定义域名与 `--edge-race` 为速度首选）。
-- **`cf-r2`（可选开启 R2 分块缓冲）**：128 MiB 分块写入 R2 后由客户端回拉并立即 `DELETE`（客户端默认滑动窗口峰值 `≤ 5 GiB`）。
+- **`cf-r2`（可选开启 R2 分块缓冲）**。客户端按块暂存和取回，逐块发送 `DELETE`。一次 `pull` 的所有文件默认共用 `5 GiB` 的暂存额度。
 
 ---
 
@@ -86,6 +86,10 @@ curl -sS https://your-worker.example.com/health
    ```
 4. **强烈建议在 Cloudflare 控制台 → R2 → `drill-bit-transit` → Settings → Object lifecycle rules 中添加一条 1 天（1 day）自动过期清理规则**，防止客户端异常断网时孤立分片长期占用 10 GB 免费存储。
 
+`--chunk-mib auto` 会根据文件大小、并发度和可用窗口选块。`--max-inflight-gib` 默认 `5`，允许从 `1 MiB`（`0.0009765625 GiB`）到 `9.5 GiB`。手工指定的块放不下时会在写入前报错。已有断点需要容纳原块大小。多个进程、历史残留对象和其他客户端各自占用存储，设置窗口时请留出余量。
+
+客户端只保留已完成的 R2 分块。中断后，未完成的块会重新暂存。删除未获确认时停止新增暂存，并在已发出的请求收尾后尝试清理本次任务。断电、强制退出或服务不可用时仍可能留下对象，因此需要过期规则。
+
 ---
 
 ## 5. 安全与合规配置说明
@@ -95,4 +99,21 @@ curl -sS https://your-worker.example.com/health
   ```jsonc
   "ALLOWED_HOSTS": "*.amazonaws.com,*.earthdata.nasa.gov,scihub.copernicus.eu"
   ```
+- 对重定向的每一跳重新检查允许的域名。数据源使用独立 CDN 时，请将必要的目标域名也列入白名单。跨源跳转会丢弃自定义上游请求头，依赖原始鉴权头的下载可能需要改用最终数据地址。
+- `cf-proxy` 和新版 `cf-r2` 会核对分块的范围和长度。源站提供强 ETag 或 Last-Modified 时，下载期间固定该版本。源站缺少可靠版本信息时，建议另行提供发布方 SHA-256。
+- 控制请求的 JSON 上限为 64 KiB，数据通过流传输。Worker 自定义日志不输出原始签名 URL。平台访问日志、客户端报告和本地清单仍可能包含敏感信息。
 - **合法使用边界**：本模板仅作为个人鉴权的科研数据中转通道，禁止用作开放代理或 VPN，使用时请遵守数据源平台与 Cloudflare 服务条款。
+
+## 6. 本地验证
+
+在仓库根目录先执行 `(cd rust && cargo build --locked)`。再用 Node.js 24 在本目录执行以下命令。测试使用本地 workerd 和临时 R2，覆盖 Python 的 curl、标准库 HTTP 和 Rust 客户端，无需线上账户。
+
+```bash
+npm ci
+npm run check
+npm run check:bundle
+npm test
+DRILL_RUST_BIN="../../rust/target/debug/drill" npm run test:runtime
+```
+
+修改 TypeScript 后，用 `npm run build:bundle` 更新 `worker.bundle.js` 和 `quick-deploy/worker.js`。

@@ -5,7 +5,7 @@
 <h1 align="center">drill-bit（钻头）</h1>
 
 <p align="center">
-  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/badge/release-v0.3.1-f0cd8f?style=flat-square" alt="Release v0.3.1" /></a>
+  <a href="https://github.com/wst-ki/drill-bit/releases"><img src="https://img.shields.io/github/v/release/wst-ki/drill-bit?color=f0cd8f&style=flat-square" alt="GitHub 最新发布版" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-48b8d0?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Rust-reqwest%20%2B%20rustls-0d354f?style=flat-square" alt="Rust CLI" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20zero--deps-0d354f?style=flat-square" alt="Python Zero Deps" />
@@ -72,7 +72,7 @@
 ```text
   [数据源层 Source]         [中转站层 Relay (自由切换/组合)]          [用户端层 Client]
   HTTP(S) 公开直链    ──┬─► cf-proxy     (零 R2 流式 Range 透传，首选) ──┐
-  批量 URL / JSON 清单──┼─► cf-r2        (128 MiB 块, R2≤5 GiB 即删)  ──┼─► Rust / Python 并发引擎
+  批量 URL / JSON 清单──┼─► cf-r2        (动态分块，逐块释放 R2)       ──┼─► Rust / Python 并发引擎
   Bearer/Cookie 源   ──┼─► openlist     (签名 /api/p/ Range 分块)     ──┤   低速熔断 + .drill-parts 续传
   OpenList / rclone  ──┼─► colab-rclone (OneDrive 直拉或 stage 接力)  ──┤   SHA-256 逐块/整文件校验
                        └─► direct       (无中转多线程直连基线)         ──┘
@@ -83,7 +83,7 @@
 | 你的当前资源 | 推荐组合 | 适用场景与特点 |
 |---|---|---|
 | **免费 CF 账号 + 可托管域名**（**速度首选 · 免绑卡**） | **`cf-proxy`** + `--edge-race` | 部署即用，不经 R2 存储；支持 HTTP Range 并发透传与非 Range 单流透传 |
-| **免费 CF 账号 + 可托管域名 + 已开通 R2** | **`cf-r2`** + `--edge-race` | 每块 `128 MiB`、**R2 峰值驻留默认锁定 ≤ 5 GiB**、拉完校验后立即 `DELETE` 释放配额 |
+| **免费 CF 账号 + 可托管域名 + 已开通 R2** | **`cf-r2`** + `--edge-race` | 自动选择块大小，同一次 `pull` 的所有文件默认共用 `5 GiB` 暂存额度，逐块取回后发出 `DELETE` |
 | **有 Google Colab + OneDrive（零 CF / 零域名）** | **`colab-rclone`** (`stage` → `pull`) | **OneDrive 本身自带国内可直连边缘，直接充当中转站**，全程不用 Cloudflare、域名或 OpenList；同文件实测 **`8.6 MiB/s`**，若直连波动可随时将下半段换插为 `openlist` |
 | **有 Google Colab + Google Drive / 受限网络** | **`colab-rclone`** (`stage`) → **`openlist`** (`pull`) | 适合上百 GB 到数 TB 数据异步转存；先在海外高带宽写入网盘，再经 OpenList+CF 断点回拉 |
 | **已有 OpenList + 自定义 CF 域名** | **`openlist`** | 列出目录、获取同源签名直链后多并发分块回拉 |
@@ -119,6 +119,36 @@
 
 ## 3 分钟快速上手
 
+以下示例适用于 **0.4.0**。先用 `drill --version` 核对版本。Python 和 Rust 都能读取同一份下载清单和断点。
+
+### 先用 2.06 MiB 数据跑通下载和验收
+
+[示例清单](examples/sentinel-2-small.json) 包含同景 Sentinel-2 的 AOT、SCL 和 WVP 三份 GeoTIFF。清单中的 SHA-256 来自项目实测，用于复现这份样本。若上游重新处理过影像，请先确认版本。
+
+```bash
+python3 scripts/drill.py pull --relay direct --list examples/sentinel-2-small.json \
+  --out-dir ./downloads --file-concurrency 2 --require-sha256 --skip-existing
+python3 scripts/drill.py verify --list examples/sentinel-2-small.json \
+  --out-dir ./downloads --require-sha256
+```
+
+验收通过时 `checked` 和 `passed` 都是 3，`failed` 和 `source_failures` 都是 0。
+
+### 用一份较大的影像试断点续传
+
+在仓库根目录执行以下命令即可直连公开样本，不需要配置中转站。大小和摘要来自仓库的 [Sentinel-2 基准记录](docs/free-tier-ablation-2026-12.md)。
+
+```bash
+mkdir -p downloads
+python3 scripts/drill.py pull --relay direct \
+  'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif' \
+  --output downloads/B04.tif --skip-existing \
+  --expected-size 159576011 \
+  --expected-sha256 a2007842ca7d0864c201081f2a5512934d43a243c9664153805fac49828f660b
+```
+
+中断后可重跑原命令。完整文件只有通过指定的大小、SHA-256 校验才会出现在目标路径。已有文件在 `--skip-existing` 下也要通过同样的检查。源站更新后如摘要不符，应先确认新版本的可信摘要。
+
 ### 第一步：安装 `drill` 客户端（三选一）
 
 #### 方式 A：一行脚本安装预编译 Rust 二进制（推荐主力，免配环境）
@@ -132,17 +162,32 @@
   ```powershell
   irm https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.ps1 | iex
   ```
-（也可直接从 [GitHub Releases](https://github.com/wst-ki/drill-bit/releases) 手动下载对应归档与 `SHA256SUMS.txt`。）
+**离线安装**可以从 [GitHub Releases](https://github.com/wst-ki/drill-bit/releases) 下载对应平台的归档和同一版本的 `SHA256SUMS.txt`，一起放进 `packages` 目录。在源码根目录执行对应的命令，安装脚本会先核对 SHA-256。
+
+```bash
+sh scripts/install.sh --version v0.4.0 --from-dir ./packages
+```
+
+```powershell
+.\scripts\install.ps1 -Version v0.4.0 -FromDir .\packages
+```
 
 #### 方式 B：从源码编译 Rust 原生客户端（纯 `rustls`，不依赖系统 OpenSSL）
 ```bash
 git clone https://github.com/wst-ki/drill-bit.git
-cd drill-bit/rust && cargo build --release
+cd drill-bit/rust && cargo build --locked --release
 mkdir -p ~/.local/bin && ln -sfn "$PWD/target/release/drill" ~/.local/bin/drill
 ```
 
-#### 方式 C：零安装 Python 3.9+ 退路（无第三方依赖）
-无需编译，推荐环境自带 `curl >= 8.4.0`（缺少时自动回退标准库 HTTP），把下面示例中的 `drill` 替换为 `python3 scripts/drill.py` 即可，配置文件与 `.drill-parts/state.json` 断点完全互通：
+#### 方式 C：Python 3.9+ 客户端（无第三方运行依赖）
+可从 [GitHub Releases](https://github.com/wst-ki/drill-bit/releases) 获取通用 Wheel，在独立环境里安装并检查版本。
+
+```bash
+python -m pip install --no-deps ./drill_bit-0.4.0-py3-none-any.whl
+drill --version
+```
+
+无需编译，推荐环境自带 `curl >= 8.4.0`。缺少时自动回退到标准库 HTTP。可把下文的 `drill` 替换为 `python3 scripts/drill.py`，也可在仓库根目录用 `uv tool install .` 安装带配置模板和 Colab 脚本的命令行工具。
 ```bash
 python3 scripts/drill.py --version
 ```
@@ -198,10 +243,16 @@ drill pull \
   --target 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif' \
   --output ./downloads/B04.tif
 ```
-> **关于 `v0.3.0` 下载内核升级**：
-> - **单文件偏移直写（默认 `--storage-mode auto`）**：预分配单个 `.drill-parts/data.downloading` 按字节偏移直写，磁盘峰值从 `2×` 降至 `1×`，免除大文件末尾复制合并 I/O；同时无缝兼容旧版 `v0.2.0` 的 `000000.part` 断点续传（也可显式传 `--storage-mode parts`）。
-> - **块内 Range 续传**：遇到流提前中断或低速熔断时记录 `partial` 字节偏移，重试直接发送 `Range: bytes=<已有偏移>-<块尾>`。
-> - **自适应分块（`--chunk-mib auto`）**：按文件大小与并发度自动选择 `4–128 MiB` 分块并延续旧断点分块大小；**交互终端（TTY）**自动在 stderr 渲染单行实时进度条（总速度、ETA、已完成分块与当前边缘 IP），重定向日志时保持简洁日志行。
+**断点如何接续**
+
+- 默认 `--storage-mode auto` 在 `.<文件名>.drill-parts/data.downloading` 中按偏移直写，数据区约占一份文件大小。`--chunk-mib auto` 优先沿用断点里的分块大小。旧版 `000000.part` 也能续传，合并时需要额外空间。
+- `direct`、`cf-proxy` 和 `openlist` 优先固定强 ETag，其次使用 Last-Modified。每块都要匹配版本和确切的 Content-Range。源站没有这些字段时，建议提供数据发布方的 SHA-256。时间戳无法区分所有同秒变更。
+- OpenList 会用同源签名链接探测实际的 Range 支持情况，对照目录给出的大小，交付前再确认大小和修改时间。签名链接不写入断点。
+- 连接中断后，直写模式可保留块内偏移及其 SHA-256。恢复时，如果前缀摘要缺失或不符，就从该块开头重传。已有旧数据却没有版本记录、而本次探测获得了版本时，请提供可信的整文件摘要或使用新路径。源版本冲突时会保留断点。
+- 如果某次下载要求整文件摘要，断点会记录 `requires_sha256`。重跑时也要传入可信摘要。修正填错的摘要后可以直接复用已下载的块。
+- 按一次 Ctrl+C 会停止派发分块，等待在途分块收尾后以 `130` 退出。请等进程退出再重跑。强制终止可能留下未清理的 R2 对象。
+- `--retries` 对分块及 `direct`、`cf-proxy`、`openlist` 的拉取探测和单流 GET 生效。源站不支持 Range 时，单流重试会从头开始。已有分块断点时，单流和 rclone 不能接管原输出路径，请恢复分块下载或使用新路径。R2 暂存按整块重试。
+- 交付依赖目标文件系统支持不覆盖已有文件的原子重命名或硬链接。无法安全交付时会报错。Linux、macOS 上断点目录需归当前用户所有且仅本人可访问。
 
 #### 2. 先探测大小与 Range 支持，或访问需要鉴权的数据源（如 NASA Earthdata / 私有仓库）
 ```bash
@@ -215,14 +266,47 @@ drill probe \
 ```
 同时支持 `--upstream-bearer-env`、`--upstream-cookie-file` 与多组 `--upstream-header`。
 
-#### 3. 批量下载清单（幂等续跑 + 文件级并行 + 自动失败回吐）与后台长任务
+#### 3. 批量下载、失败重试与离线验收
+
+有可信摘要时，可使用 JSON 清单。将下例保存为 `scene.json`。示例摘要来自本仓库的基准记录。每个文件占一项，`size` 按字节计，`output_name` 只填文件名。
+
+```json
+{
+  "items": [
+    {
+      "url": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif",
+      "output_name": "B04.tif",
+      "size": 159576011,
+      "sha256": "a2007842ca7d0864c201081f2a5512934d43a243c9664153805fac49828f660b"
+    }
+  ]
+}
+```
+
 ```bash
-# 批量并发拉取：--skip-existing 核对大小/SHA-256 跳过已完成文件，--file-concurrency 并行拉多文件（总连接受 --concurrency 全局上限控制）
+drill pull --relay direct --list scene.json --out-dir ./downloads \
+  --require-sha256 --skip-existing --continue-on-error > pull.json
+
+# 断网后也能复核原清单。文件搬家后只需调整 --out-dir
+drill verify --list scene.json --out-dir ./downloads --require-sha256
+drill verify --list pull.json --out-dir ./downloads --require-sha256
+```
+
+- `pull --require-sha256` 会在传输前检查每一项是否有摘要。单目标可直接用 `--expected-size` 和 `--expected-sha256`，与清单冲突时停止。
+- Windows 和 macOS 的批量下载与校验会一起检查仅大小写不同的输出名，例如 `A.tif` 和 `a.tif`。为避免两条记录指向同一文件，请为它们指定不同的 `output_name`。这条保守规则也适用于这两个系统上区分大小写的卷。
+- `--skip-existing` 按清单核对大小和摘要。两项都没有时只检查远端大小，结果标记为 `remote-size`。相同大小不能排除内容不同。
+- `verify --list` 支持输入清单、`staged_manifest.json` 和单文件或批量 `pull` 的 JSON 报告。读取报告时只保留输出文件名，支持 Windows 与 Unix 路径。用报告可以查出下载后发生的改动。若要证明文件与源数据一致，需要对照可信的原始摘要。
+- `verify` 返回的 `failed` 是本地校验失败数，`source_failures` 包含转存未完成项和报告中的下载失败项。两者同时为零才通过。清单中只有 URL、没有大小或摘要的项无法离线验收。
+- 上游清单含 `incomplete_count` 未完成项时，`probe` 会报告缺项并返回 `1`，`stage` 拒绝用部分结果重建计划。`pull` 默认在联网前停止。显式传 `--continue-on-error` 可取回已确认项，报告仍保留缺项数量，退出码为 `1`。
+
+纯文本 `urls.txt` 也可用于批量下载，每行一个 URL。以下示例使用已配置的 Worker。
+
+```bash
+# 两个文件共用最多 8 个分块传输名额
 drill pull \
   --relay cf-proxy \
   --worker-url https://your-worker.example.com \
   --cf-token-file ~/.config/drill-bit/transit.token \
-  --resolve-ip <EDGE_IP> \
   --concurrency 8 \
   --file-concurrency 2 \
   --skip-existing \
@@ -230,29 +314,36 @@ drill pull \
   --out-dir ./downloads \
   --continue-on-error
 
-# 如有失败项，自动生成 ./downloads/failed_manifest.json，直接复跑补齐即可：
-drill pull --list ./downloads/failed_manifest.json --out-dir ./downloads --skip-existing
+# 仅重试本次下载失败的条目。文件名以报告里的 failed_manifest 为准
+drill pull --relay cf-proxy --worker-url https://your-worker.example.com \
+  --cf-token-file ~/.config/drill-bit/transit.token \
+  --list ./downloads/failed_manifest.json --out-dir ./downloads --skip-existing
 
 # 独立校验本地已有文件的大小与 SHA-256
 drill verify --file ./downloads/B04.tif \
   --expected-sha256 a2007842ca7d0864c201081f2a5512934d43a243c9664153805fac49828f660b
 ```
-> **远程 SSH 挂机重要提示**：运行数小时大任务时，请用 `setsid` 脱离会话进程组并搭配 `--cf-token-file`，**不要用 `nohup` 或 `--cf-token-stdin`**（SSH 断开后 SIGHUP 或空 stdin 管道会导致任务失败）：
+默认失败清单重名时自动使用 `failed_manifest.1.json` 等新文件。自定义 `--failed-manifest` 需指定未使用的路径。补齐后用**原始完整清单**验收全批。
+
+> 长时间通过 SSH 在 Linux 主机运行时，可用 `setsid` 并指定凭据文件。将 JSON 报告与进度日志分开保存，便于离线校验。
 > ```bash
-> setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &
+> setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > pull.json 2> drill.log &
 > ```
 
 #### 4. 零 CF 纯 OneDrive 中转（含 `Open in Colab` 工作台）、R2 分块缓冲与 OpenList 两阶段
 - **零 CF / 零域名（OneDrive 直接作中转站）**：推荐直接点击 <a href="https://colab.research.google.com/github/wst-ki/drill-bit/blob/main/relays/colab-rclone/drill_stage.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" height="18" /></a> 打开 [drill_stage.ipynb](relays/colab-rclone/drill_stage.ipynb) 完成断点滚动转存（支持 `--skip-existing`、`--sync-remote-manifest`、`--continue-on-error` 与小文件防 429 的 `--pack-tar`），再回到本机直拉并校验 SHA-256：
   ```bash
   drill stage --list urls.txt --rclone-remote onedrive:staging --out-dir ./stage-bundle
-  drill probe --relay colab-rclone --target 'onedrive:staging/B04.tif'
-  drill pull  --relay colab-rclone --target 'onedrive:staging/B04.tif' --concurrency 4 --output ./downloads/B04.tif
+  # 在 Colab 用包内的 stage_plan.json 和 drill_stage.py 完成转存，取回 staged_manifest.json
+  drill pull --relay colab-rclone --list staged_manifest.json --out-dir ./downloads --require-sha256
+  drill verify --list staged_manifest.json --out-dir ./downloads --require-sha256
   ```
-- **切换 `cf-r2`**：打开 [relays/cf-worker/wrangler.jsonc.example](relays/cf-worker/wrangler.jsonc.example) 中的 `r2_buckets` 配置并部署，然后把命令行 `--relay cf-proxy` 换成 `--relay cf-r2` 即可（峰值 R2 驻留默认 ≤ `5 GiB`，拉完自动 `DELETE`）。
+- **切换 `cf-r2`**。配置 [Worker 的 R2 绑定和对象过期规则](relays/cf-worker/README.md)，将 `--relay cf-proxy` 改为 `--relay cf-r2`。`--max-inflight-gib` 默认值为 `5`，只约束这次拉取，另需考虑其他进程和历史残留对象。
 - **Colab + rclone + OpenList（适合 Google Drive 或受限出口）**：运行 `drill stage --list urls.txt --rclone-remote gdrive:staging --openlist-prefix /gdrive/staging --out-dir ./stage-bundle` 生成转存包，详见 [relays/colab-rclone/README.md](relays/colab-rclone/README.md)。
 
 #### 5. 初始化本地配置文件（可选，免去每次重复传参）
+
+`setup` 和 `init-config` 会保留现有目录权限。在 Unix 上，新建配置和凭据文件仅本人可读写。默认不会替换已有配置或同目录的凭据，如需更新请先核对输出目录及 `transit.token`、`openlist.pass`，再使用 `--force`。
 ```bash
 drill init-config
 # 默认生成在 ~/.config/drill-bit/config.json（模板不含任何真实密码或令牌）
@@ -305,15 +396,19 @@ drill-bit/
 
 ## 安全、隐私与合规声明
 
-- **零隐私残留**：本仓库不包含任何个人域名、优选 IP、内部服务器信息、账号或凭据；内置 [scripts/check_public_hygiene.py](scripts/check_public_hygiene.py) 守卫检查，Worker 端默认启用常量时间 Bearer 鉴权、`ALLOWED_HOSTS` 白名单以及内网/回环/CGNAT/云元数据 SSRF 拦截。
+- **妥善保管运行文件**。源地址可能带签名。清单、报告、断点、日志和转存包可能包含完整地址、路径和错误详情，请使用私有目录。公开分享前手动脱敏，可用 [scripts/check_public_hygiene.py](scripts/check_public_hygiene.py) 辅助检查。部署 Worker 时请限制 `ALLOWED_HOSTS` 并保管好中转令牌。
 - **仅限合法用途**：`drill-bit` 仅用于公开科研数据集及用户合法已授权数据的传输归档；请严格遵守数据源平台、Cloudflare、Google Colab 及网盘服务商的服务条款，严禁用于未授权访问或开放代理服务。
 
 ## 离线测试与自检
 
 ```bash
-uv run python -m unittest discover -s tests -v
-(cd rust && cargo test)
+(cd rust && cargo test --locked)
+DRILL_RUST_BIN="$PWD/rust/target/debug/drill" uv run python -m unittest discover -s tests -v
 uv run python scripts/check_public_hygiene.py --check-git-identity
+
+# 本地 workerd / R2 模拟环境，首次安装开发依赖需要联网
+(cd relays/cf-worker && npm ci && npm run check && npm run check:bundle && npm test && \
+  DRILL_RUST_BIN="../../rust/target/debug/drill" npm run test:runtime)
 ```
 
 ## License

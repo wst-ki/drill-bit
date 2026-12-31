@@ -45,7 +45,7 @@ class SourceAndManifestTests(unittest.TestCase):
                         staged_path="/onedrive/staging/a.tif",
                         output_name="a.tif",
                         size=1024,
-                        sha256="deadbeef",
+                        sha256="deadbeef" * 8,
                     )
                 ],
             )
@@ -54,7 +54,7 @@ class SourceAndManifestTests(unittest.TestCase):
             self.assertEqual(loaded[0].kind, "openlist")
             self.assertEqual(loaded[0].source, "/onedrive/staging/a.tif")
             self.assertEqual(loaded[0].expected_size, 1024)
-            self.assertEqual(loaded[0].expected_sha256, "deadbeef")
+            self.assertEqual(loaded[0].expected_sha256, "deadbeef" * 8)
 
     def test_upstream_headers_from_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +88,7 @@ class SourceAndManifestTests(unittest.TestCase):
                         staged_path="onedrive:staging/sub/a.tif",
                         output_name="a.tif",
                         size=2048,
-                        sha256="abcd",
+                        sha256="abcd" * 16,
                     )
                 ],
             )

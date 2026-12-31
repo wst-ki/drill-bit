@@ -1,18 +1,27 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "drill-bit"
-version = "0.3.1"
+version = "0.4.0"
 description = "Modular remote-sensing and scientific large-file transfer toolkit and agent skill (CF Workers/R2, OpenList, Colab+rclone)."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = []
 
 [project.scripts]
 drill = "drill_bit.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["drill_bit*"]
+[tool.setuptools]
+packages = ["drill_bit", "drill_bit.relays", "drill_bit._resources"]
+include-package-data = false
+
+# Bundle the same templates embedded by Rust, without a second editable copy.
+[tool.setuptools.package-dir]
+"drill_bit._resources" = "."
+
+[tool.setuptools.package-data]
+"drill_bit._resources" = ["config.example.json", "relays/colab-rclone/drill_stage.py"]

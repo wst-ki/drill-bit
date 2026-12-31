@@ -269,7 +269,7 @@ def create_mock_rclone(
     worker_py = bin_dir / "mock_rclone_impl.py"
     worker_py.write_text(
         f"""#!/usr/bin/env python3
-import json, shutil, sys, time
+import hashlib, json, shutil, sys, time
 from pathlib import Path
 
 log_path = Path({str(api_log)!r})
@@ -303,11 +303,19 @@ if cmd == "copyto":
     sys.exit(0)
 
 if cmd == "lsjson":
-    target = resolve(args[-1])
+    stat_path = args[args.index("--stat") + 1]
+    target = resolve(stat_path)
     if not target.exists():
-        print(f"not found: {{args[-1]}}", file=sys.stderr)
+        print(f"not found: {{stat_path}}", file=sys.stderr)
         sys.exit(3)
-    print(json.dumps({{"IsDir": target.is_dir(), "Size": target.stat().st_size}}))
+    result = {{"IsDir": target.is_dir(), "Size": target.stat().st_size}}
+    if "--hash-type" in args and args[args.index("--hash-type") + 1] == "sha256" and target.is_file():
+        digest = hashlib.sha256()
+        with target.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        result["Hashes"] = {{"sha256": digest.hexdigest()}}
+    print(json.dumps(result))
     sys.exit(0)
 
 print(f"unsupported mock rclone command: {{cmd}}", file=sys.stderr)

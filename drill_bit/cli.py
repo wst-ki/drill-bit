@@ -5,14 +5,14 @@ import argparse
 import json
 import os
 import sys
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import tempfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .client import DownloadError, HttpClient, _safe_print, save_json_atomic, sha256_file
+from .client import BatchSlots, DownloadError, HttpClient, _safe_print, bounded_map, publish_file, sha256_file
 from .config import (
     DEFAULT_CONCURRENCY,
     DEFAULT_LOW_SPEED_LIMIT,
@@ -37,8 +37,11 @@ from .relays import (
     RelayAdapter,
     generate_colab_stage_bundle,
 )
-from .setup_wizard import run_setup
-from .source import SourceError, SourceTarget, build_upstream_headers, load_targets
+from .resources import template_text
+from .manifest import write_private_text
+from .setup_wizard import config_output_path, run_setup
+from .source import SourceError, SourceTarget, build_upstream_headers, load_target_batch, output_name_key, validate_sha256
+from .verify import verify_manifest
 
 RELAY_CHOICES = ("cf-r2", "cf-proxy", "openlist", "colab-rclone", "direct")
 STORAGE_CHOICES = ("auto", "direct", "parts")
@@ -318,7 +321,7 @@ def _make_http_client(
     )
 
 
-def _check_skip_existing(dest: Path, target: SourceTarget) -> dict[str, Any] | None:
+def _check_skip_existing(dest: Path, target: SourceTarget, relay: RelayAdapter) -> dict[str, Any] | None:
     """Return skip report if dest already exists and passes validation; None if download should proceed."""
     if not dest.exists() and not dest.is_symlink():
         return None
@@ -333,10 +336,13 @@ def _check_skip_existing(dest: Path, target: SourceTarget) -> dict[str, Any] | N
                 f"已存在文件大小不符，拒绝跳过: {dest}（期望 {target.expected_size}，实际 {actual_size}）"
             )
         verified = "size"
-    else:
-        if actual_size == 0:
-            raise DownloadError(f"已存在文件为空（0 字节），拒绝跳过: {dest}")
-        verified = "exists"
+    elif not target.expected_sha256:
+        remote_size = relay.probe(target).size
+        if remote_size is None or actual_size != remote_size:
+            raise DownloadError(
+                f"无法确认已有文件与源大小一致，拒绝跳过: {dest}（源 {remote_size}，实际 {actual_size}）"
+            )
+        verified = "remote-size"
 
     actual_sha: str | None = None
     if target.expected_sha256:
@@ -373,6 +379,35 @@ def _failure_to_manifest_item(target: SourceTarget, error: str) -> dict[str, Any
     return entry
 
 
+def _failure_path(out_dir: Path, requested: Path | None, planned: set[Path]) -> Path:
+    if requested is not None:
+        path = requested.expanduser().absolute()
+        if path.exists() or path.is_symlink() or path.parent.resolve() / output_name_key(path.name) in planned:
+            raise ConfigError("--failed-manifest 与现有文件或下载目标冲突，请使用新路径")
+        return path
+    path = out_dir / "failed_manifest.json"
+    serial = 0
+    while path in planned or path.exists() or path.is_symlink():
+        serial += 1
+        path = out_dir / f"failed_manifest.{serial}.json"
+    return path
+
+
+def _write_failures(path: Path, items: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".drill-failures-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({
+                "version": 1,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "items": items,
+            }, stream, ensure_ascii=False, indent=2)
+        publish_file(Path(name), path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def _cmd_probe(args: argparse.Namespace) -> int:
     cfg = load_effective_config(args.config)
     relay_name = args.relay or cfg.get("default_relay") or "cf-proxy"
@@ -389,7 +424,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         cookie_file=args.upstream_cookie_file,
         extra_headers=args.upstream_header,
     )
-    targets = load_targets(
+    targets, incomplete = load_target_batch(
         target=_resolve_target_arg(args),
         list_file=args.list_file,
         allow_http=args.allow_http,
@@ -407,8 +442,11 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                 "note": info.note,
             }
         )
-    print(json.dumps(results[0] if len(results) == 1 else {"items": results}, ensure_ascii=False, indent=2))
-    return 0
+    report = results[0] if len(results) == 1 else {"items": results}
+    if incomplete:
+        report["incomplete_count"] = incomplete
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 1 if incomplete else 0
 
 
 def _cmd_stage(args: argparse.Namespace) -> int:
@@ -419,16 +457,20 @@ def _cmd_stage(args: argparse.Namespace) -> int:
     if not remote:
         raise ConfigError("stage 需要 --rclone-remote（例如 onedrive:remote-sensing-staging）")
     openlist_prefix = args.openlist_prefix or rcfg.get("openlist_prefix")
-    targets = load_targets(
+    targets, incomplete = load_target_batch(
         target=args.target,
         list_file=args.list_file,
         allow_http=args.allow_http,
     )
+    if incomplete:
+        raise SourceError(f"清单仍有 {incomplete} 项未完成，请使用原始完整计划生成转存包")
     summary = generate_colab_stage_bundle(
         targets,
         out_dir=args.out_dir,
         rclone_remote=remote,
         openlist_prefix=openlist_prefix,
+        force=args.force,
+        input_path=args.list_file,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
@@ -440,13 +482,6 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     file_concurrency = int(args.file_concurrency)
     if not 1 <= file_concurrency <= 8:
         raise ConfigError("--file-concurrency 必须在 1..8 之间")
-    cf_token = (
-        _resolve_cf_token(args, cfg, relay_name, required=True)
-        if relay_name in ("cf-proxy", "cf-r2")
-        else None
-    )
-    http_client = _make_http_client(args, cfg, cf_token=cf_token)
-    relay = _build_relay(args, cfg, http_client, cf_token=cf_token)
     chunk_mib = parse_chunk_mib(args.chunk_mib) if args.chunk_mib is not None else parse_chunk_mib(cfg.get("chunk_mib"))
     concurrency = (
         args.concurrency if args.concurrency is not None else int(cfg.get("concurrency", DEFAULT_CONCURRENCY))
@@ -454,6 +489,9 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     if not 1 <= concurrency <= 16:
         raise ConfigError("concurrency 必须在 1..16 之间")
     retries = args.retries if args.retries is not None else int(cfg.get("retries", DEFAULT_RETRIES))
+    if not 0 <= retries <= 5:
+        raise ConfigError("--retries 必须在 0..5 之间")
+    file_concurrency = min(file_concurrency, concurrency)
     storage_mode = args.storage_mode
 
     headers = build_upstream_headers(
@@ -462,24 +500,61 @@ def _cmd_pull(args: argparse.Namespace) -> int:
         cookie_file=args.upstream_cookie_file,
         extra_headers=args.upstream_header,
     )
-    targets = load_targets(
+    targets, incomplete = load_target_batch(
         target=_resolve_target_arg(args),
         list_file=args.list_file,
         allow_http=args.allow_http,
         headers=headers,
     )
 
+    if incomplete:
+        message = f"上游转存仍有 {incomplete} 项未完成"
+        if not args.continue_on_error:
+            raise SourceError(message + "，如需仅拉取可用项，请传 --continue-on-error")
+        print(message + "，仅拉取已确认项", file=sys.stderr)
+
+    def finish(report: dict[str, Any]) -> int:
+        if incomplete:
+            report["incomplete_count"] = incomplete
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1 if incomplete or report.get("failed") else 0
+
+    if args.output is not None and (len(targets) != 1 or args.out_dir is not None):
+        raise ConfigError("--output 仅适用于单个目标，且不能与 --out-dir 同用")
+    if args.expected_size is not None or args.expected_sha256 is not None:
+        if len(targets) != 1:
+            raise ConfigError("--expected-size 和 --expected-sha256 仅适用于单个目标，批量请在清单中逐项填写")
+        item = targets[0]
+        size = args.expected_size
+        digest = validate_sha256(args.expected_sha256) if args.expected_sha256 is not None else None
+        if size is not None and not 0 <= size < 2**64:
+            raise ConfigError("--expected-size 必须是非负整数字节数")
+        if size is not None and item.expected_size not in (None, size):
+            raise ConfigError("--expected-size 与清单冲突")
+        if digest and item.expected_sha256 not in (None, digest):
+            raise ConfigError("--expected-sha256 与清单冲突")
+        targets[0] = replace(item, expected_size=size if size is not None else item.expected_size,
+                             expected_sha256=digest or item.expected_sha256)
+    if args.require_sha256 and any(not item.expected_sha256 for item in targets):
+        raise ConfigError("--require-sha256 要求每个目标都有预期 SHA-256，尚未开始下载")
+
+    cf_token = (
+        _resolve_cf_token(args, cfg, relay_name, required=True)
+        if relay_name in ("cf-proxy", "cf-r2")
+        else None
+    )
+    http_client = _make_http_client(args, cfg, cf_token=cf_token)
+    relay = _build_relay(args, cfg, http_client, cf_token=cf_token)
     if len(targets) == 1 and args.out_dir is None:
         single_out = (
-            args.output.expanduser().resolve()
+            args.output.expanduser().absolute()
             if args.output is not None
-            else (Path.cwd() / (targets[0].output_name or "download.bin")).resolve()
+            else Path.cwd() / (targets[0].output_name or "download.bin")
         )
         if args.skip_existing:
-            skip_rep = _check_skip_existing(single_out, targets[0])
+            skip_rep = _check_skip_existing(single_out, targets[0], relay)
             if skip_rep is not None:
-                print(json.dumps(skip_rep, ensure_ascii=False, indent=2))
-                return 0
+                return finish(skip_rep)
         report = relay.pull(
             targets[0],
             single_out,
@@ -488,8 +563,7 @@ def _cmd_pull(args: argparse.Namespace) -> int:
             retries=retries,
             storage_mode=storage_mode,
         )
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
+        return finish(report)
 
     if args.out_dir is None:
         raise ConfigError("批量清单下载请提供 --out-dir")
@@ -502,19 +576,21 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     for idx, item in enumerate(targets, 1):
         name = item.output_name or f"item_{idx:04d}.bin"
         dest = out_dir / name
-        if dest in seen_dests:
+        key = out_dir / output_name_key(name)
+        if key in seen_dests:
             raise SourceError(f"批量清单存在重复输出文件名: {name}")
-        seen_dests.add(dest)
+        seen_dests.add(key)
         planned.append((idx, item, dest))
 
-    global_sem = threading.Semaphore(concurrency) if file_concurrency > 1 else None
+    failure_path = _failure_path(out_dir, args.failed_manifest, seen_dests) if args.continue_on_error else None
+    global_sem = BatchSlots(concurrency) if file_concurrency > 1 else None
     per_file_streams = max(1, concurrency // file_concurrency) if (file_concurrency > 1 and relay_name == "colab-rclone") else concurrency
     multi_prefix = file_concurrency > 1
 
     def _run_one(idx: int, item: SourceTarget, dest: Path) -> tuple[int, str, dict[str, Any]]:
         try:
             if args.skip_existing:
-                skip_rep = _check_skip_existing(dest, item)
+                skip_rep = _check_skip_existing(dest, item, relay)
                 if skip_rep is not None:
                     return idx, "skipped", skip_rep
             prefix = f"[{dest.name}] " if multi_prefix else ""
@@ -529,7 +605,7 @@ def _cmd_pull(args: argparse.Namespace) -> int:
                 progress_prefix=prefix,
             )
             return idx, "completed", rep
-        except (DownloadError, SourceError, ConfigError) as exc:
+        except (DownloadError, SourceError, ConfigError, OSError) as exc:
             if not args.continue_on_error:
                 raise
             return idx, "failed", {
@@ -544,15 +620,8 @@ def _cmd_pull(args: argparse.Namespace) -> int:
         for idx, item, dest in planned:
             outcomes.append(_run_one(idx, item, dest))
     else:
-        with ThreadPoolExecutor(max_workers=file_concurrency) as pool:
-            futures = [pool.submit(_run_one, idx, item, dest) for idx, item, dest in planned]
-            try:
-                for fut in as_completed(futures):
-                    outcomes.append(fut.result())
-            except BaseException:
-                for fut in futures:
-                    fut.cancel()
-                raise
+        assert global_sem is not None
+        outcomes.extend(bounded_map(lambda row: _run_one(*row), planned, file_concurrency, global_sem.cancelled))
 
     outcomes.sort(key=lambda t: t[0])
     reports: list[dict[str, Any]] = []
@@ -577,23 +646,11 @@ def _cmd_pull(args: argparse.Namespace) -> int:
         "failed": failures,
     }
     if failures:
-        failed_manifest_path = (
-            args.failed_manifest.expanduser().resolve()
-            if args.failed_manifest is not None
-            else (out_dir / "failed_manifest.json")
-        )
-        save_json_atomic(
-            failed_manifest_path,
-            {
-                "version": 1,
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "items": failed_manifest_items,
-            },
-        )
-        summary["failed_manifest"] = str(failed_manifest_path)
+        assert failure_path is not None
+        _write_failures(failure_path, failed_manifest_items)
+        summary["failed_manifest"] = str(failure_path)
 
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 1 if failures else 0
+    return finish(summary)
 
 
 def _cmd_openlist_query(args: argparse.Namespace, *, mode: str) -> int:
@@ -611,9 +668,21 @@ def _cmd_openlist_query(args: argparse.Namespace, *, mode: str) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    file_path = args.file.expanduser().resolve()
-    if not file_path.is_file():
-        raise DownloadError(f"待校验文件不存在: {file_path}")
+    if args.list_file is not None:
+        if args.out_dir is None or args.expected_size is not None or args.expected_sha256 is not None:
+            raise ConfigError("verify --list 需要 --out-dir，预期大小和摘要请在清单中逐项填写")
+        result = verify_manifest(args.list_file, args.out_dir, require_sha256=args.require_sha256)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    if args.out_dir is not None or args.require_sha256:
+        raise ConfigError("--out-dir 和 --require-sha256 仅适用于 verify --list")
+    if args.expected_sha256 is not None:
+        validate_sha256(args.expected_sha256)
+    if args.expected_size is not None and not 0 <= args.expected_size < 2**64:
+        raise ConfigError("--expected-size 必须是非负整数字节数")
+    file_path = args.file.expanduser().absolute()
+    if file_path.is_symlink() or not file_path.is_file():
+        raise DownloadError(f"待校验路径不是普通文件: {file_path}")
     actual_size = file_path.stat().st_size
     actual_sha = sha256_file(file_path)
     ok = True
@@ -637,14 +706,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_init_config(args: argparse.Namespace) -> int:
-    dest = args.output.expanduser()
-    if dest.exists() and not args.force:
-        raise ConfigError(f"配置文件已存在，拒绝覆盖: {dest}（可用 --force 覆盖）")
-    template = Path(__file__).resolve().parents[1] / "config.example.json"
-    if not template.is_file():
-        raise ConfigError("未找到 config.example.json 模板")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+    dest = config_output_path(args.output, args.force)
+    template = template_text("config.example.json")
+    write_private_text(dest, template, replace=args.force)
     print(f"已生成配置文件模板: {dest}")
     return 0
 
@@ -819,6 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--rclone-remote", default=None, help="目标 rclone 远端，如 onedrive:staging")
     p_stage.add_argument("--openlist-prefix", default=None, help="对应的 OpenList 挂载目录前缀")
     p_stage.add_argument("--out-dir", type=Path, default=Path("./drill-stage-bundle"))
+    p_stage.add_argument("--force", action="store_true", help="允许更新现有任务包文件，始终保留输入清单")
     p_stage.add_argument("--allow-http", action="store_true")
     src_stage = p_stage.add_mutually_exclusive_group(required=True)
     src_stage.add_argument("--target", default=None)
@@ -829,11 +894,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_source_args(p_pull)
     p_pull.add_argument("--output", type=Path, default=None, help="单文件本地保存路径")
     p_pull.add_argument("--out-dir", type=Path, default=None, help="批量或单文件保存目录")
+    p_pull.add_argument("--expected-size", type=int, help="单文件预期字节数，与清单不一致时中止")
+    p_pull.add_argument("--expected-sha256", help="单文件预期 SHA-256，校验通过才交付")
     p_pull.add_argument("--chunk-mib", default=None, help="分块大小 MiB（默认 auto 按文件大小自适应，或 1..2048 整数）")
     p_pull.add_argument("--storage-mode", choices=STORAGE_CHOICES, default="auto", help="落盘模式：auto/direct（1x 磁盘偏移直写，默认）/parts（旧分块模式）")
     p_pull.add_argument("--concurrency", type=int, default=None)
     p_pull.add_argument("--file-concurrency", type=int, default=1, help="批量清单并发文件数（1..8，受全局 --concurrency 信号量限制）")
     p_pull.add_argument("--retries", type=int, default=None)
+    p_pull.add_argument("--require-sha256", action="store_true", help="下载前检查所有目标都有预期 SHA-256，缺一即停止")
     p_pull.add_argument("--skip-existing", action="store_true", help="跳过已存在且通过校验的文件（幂等续跑）")
     p_pull.add_argument("--failed-manifest", type=Path, default=None, help="自定义失败条目回吐清单路径（默认 <out-dir>/failed_manifest.json）")
     p_pull.add_argument("--continue-on-error", action="store_true")
@@ -849,7 +917,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--per-page", type=int, default=50)
 
     p_verify = sub.add_parser("verify", help="校验本地文件大小与 SHA-256")
-    p_verify.add_argument("--file", type=Path, required=True)
+    verify_mode = p_verify.add_mutually_exclusive_group(required=True)
+    verify_mode.add_argument("--file", type=Path, help="单文件路径")
+    verify_mode.add_argument("--list", dest="list_file", type=Path, help="JSON 清单或保存的 pull JSON 报告")
+    p_verify.add_argument("--out-dir", type=Path, help="清单文件所在的本地数据目录")
+    p_verify.add_argument("--require-sha256", action="store_true", help="缺少预期 SHA-256 的条目也判为失败")
     p_verify.add_argument("--expected-size", type=int, default=None)
     p_verify.add_argument("--expected-sha256", default=None)
 

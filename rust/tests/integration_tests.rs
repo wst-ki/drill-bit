@@ -840,7 +840,7 @@ fn test_rclone_target_parsing_and_relay_path() {
             staged_path: "onedrive:staging/sub/a.tif".to_string(),
             output_name: "a.tif".to_string(),
             size: Some(2048),
-            sha256: Some("abcd".to_string()),
+            sha256: Some("abcd".repeat(16)),
         }],
     );
     let mpath = write_manifest(&tmp.join("staged_manifest.json"), &manifest).unwrap();
@@ -880,6 +880,11 @@ async fn test_legacy_parts_checkpoint_and_direct_resume() {
     let out = tmp.join("legacy.tif");
     let folder = tmp.join(".legacy.tif.drill-parts");
     std::fs::create_dir_all(&folder).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     std::fs::write(folder.join("000000.part"), &part0).unwrap();
     let identity = json!({"relay": "direct", "url": "https://example.org/legacy.tif", "size": payload.len()});
     let state_json = json!({

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use reqwest::Method;
 use serde::Deserialize;
@@ -8,8 +10,8 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::client::{
-    resolve_chunk_mib, run_chunked_download_with_options, ChunkedDownloadOptions, CleanupFn,
-    DirectPartFetchFn, DownloadReport, EdgeIpGetter, EdgeIpRotator, HttpClient,
+    resolve_chunk_mib, run_chunked_download_with_options, ChunkedDownloadOptions,
+    DirectPartFetchFn, DownloadReport, EdgeIpGetter, EdgeIpRotator, HttpClient, HttpValidator,
 };
 use crate::error::{DrillError, Result};
 use crate::relays::ProbeInfo;
@@ -19,12 +21,10 @@ use crate::source::{validate_base_origin, SourceTarget, TargetKind};
 struct TransferPlan {
     job_id: String,
     size: u64,
-    #[serde(default = "default_true")]
     ranged: bool,
-}
-
-fn default_true() -> bool {
-    true
+    chunk_size: u64,
+    parts: u64,
+    http_validator: Option<HttpValidator>,
 }
 
 pub struct CfR2Relay {
@@ -32,6 +32,7 @@ pub struct CfR2Relay {
     pub base: String,
     pub token: String,
     pub max_inflight_gib: f64,
+    window_kib: Arc<Semaphore>,
 }
 
 impl CfR2Relay {
@@ -46,10 +47,9 @@ impl CfR2Relay {
         if token.is_empty() {
             return Err(DrillError::Download("cf-r2 需要 TRANSIT_TOKEN".to_string()));
         }
-        if max_inflight_gib <= 0.0 || max_inflight_gib > 9.5 {
+        if !(1.0 / 1024.0..=9.5).contains(&max_inflight_gib) {
             return Err(DrillError::Download(
-                "max_inflight_gib 建议保持在 (0, 9.5] 内（默认 5.0 GiB 以防超出 R2 10 GB 免费额度）"
-                    .to_string(),
+                "max_inflight_gib 必须在 1 MiB 至 9.5 GiB 之间".to_string(),
             ));
         }
         Ok(Self {
@@ -57,12 +57,16 @@ impl CfR2Relay {
             base,
             token: token.to_string(),
             max_inflight_gib,
+            window_kib: Arc::new(Semaphore::new((max_inflight_gib * 1_048_576.0) as usize)),
         })
     }
 
     fn auth_headers(&self) -> HashMap<String, String> {
         let mut h = HashMap::new();
-        h.insert("Authorization".to_string(), format!("Bearer {}", self.token));
+        h.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", self.token),
+        );
         h
     }
 
@@ -88,7 +92,9 @@ impl CfR2Relay {
             )
             .await
             .map_err(|e| match e {
-                DrillError::Retryable(m) => DrillError::Download(format!("cf-r2 创建任务失败：{m}")),
+                DrillError::Retryable(m) => {
+                    DrillError::Download(format!("cf-r2 创建任务失败：{m}"))
+                }
                 other => other,
             })?;
         if resp.status != 200 {
@@ -102,8 +108,21 @@ impl CfR2Relay {
             .ok_or_else(|| DrillError::Download("cf-r2 未返回计划响应".to_string()))?;
         let plan: TransferPlan = serde_json::from_slice(&bytes)
             .map_err(|_| DrillError::Download("cf-r2 返回了无效 JSON 计划".to_string()))?;
-        if plan.job_id.is_empty() {
-            return Err(DrillError::Download("cf-r2 计划缺少 job_id".to_string()));
+        if plan.job_id.is_empty()
+            || !plan
+                .job_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !(1..=2048).contains(&chunk_mib)
+            || plan.size == 0
+            || plan.size >= (1 << 53)
+            || plan.chunk_size != (chunk_mib as u64) * 1_048_576
+            || plan.parts != plan.size.div_ceil(plan.chunk_size)
+            || plan.http_validator.as_ref().is_some_and(|v| !v.is_valid())
+        {
+            return Err(DrillError::Download(
+                "cf-r2 计划大小、分块或任务字段无效".to_string(),
+            ));
         }
         Ok(plan)
     }
@@ -135,8 +154,17 @@ impl CfR2Relay {
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
-        self.pull_with_options(target, output, chunk_mib, concurrency, retries, "auto", None, "")
-            .await
+        self.pull_with_options(
+            target,
+            output,
+            chunk_mib,
+            concurrency,
+            retries,
+            "auto",
+            None,
+            "",
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -177,43 +205,78 @@ impl CfR2Relay {
             let max_r2_chunk_mib = (self.max_inflight_gib * 1024.0).floor().max(1.0) as usize;
             eff_chunk_mib = eff_chunk_mib.min(max_r2_chunk_mib);
         }
+        if plan.size.min(eff_chunk_mib as u64 * 1_048_576)
+            > (self.max_inflight_gib * 1_048_576.0) as u64 * 1024
+        {
+            return Err(DrillError::Download(
+                "分块大小超过 R2 驻留上限，请减小 --chunk-mib 或使用 auto".to_string(),
+            ));
+        }
         if eff_chunk_mib != initial_chunk_mib {
-            plan = self.create_plan(target, eff_chunk_mib).await?;
+            let replacement = self.create_plan(target, eff_chunk_mib).await?;
+            if replacement.size != plan.size
+                || replacement.ranged != plan.ranged
+                || replacement.http_validator != plan.http_validator
+            {
+                return Err(DrillError::Download(
+                    "cf-r2 调整分块时源版本、大小或 Range 支持已变化".to_string(),
+                ));
+            }
+            plan = replacement;
         }
 
-        let max_inflight_parts = ((self.max_inflight_gib * 1024.0) / (eff_chunk_mib as f64))
-            .floor()
-            .max(1.0) as usize;
-        let r2_slots = Arc::new(Semaphore::new(max_inflight_parts));
-        let identity = json!({
+        let window_kib = self.window_kib.clone();
+        let mut identity = json!({
             "relay": "cf-r2",
             "worker": self.base,
             "url": target.source,
             "size": plan.size,
             "chunk_mib": eff_chunk_mib,
         });
+        if let Some(v) = &plan.http_validator {
+            identity["http_validator"] = json!(v);
+        }
 
         let http = self.http.clone();
         let base = self.base.clone();
         let auth = self.auth_headers();
         let job_id = plan.job_id.clone();
         let upstream_headers = target.headers.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_for_fetch = started.clone();
 
         let fetch_direct: DirectPartFetchFn = Arc::new(
-            move |index, _req_start, _end, count, data_path, target_offset, _written_out, on_bytes| {
+            move |index,
+                  req_start,
+                  _end,
+                  count,
+                  data_path,
+                  target_offset,
+                  _written_out,
+                  on_bytes| {
                 let http = http.clone();
                 let base = base.clone();
                 let auth = auth.clone();
                 let job_id = job_id.clone();
                 let upstream_headers = upstream_headers.clone();
-                let r2_slots = r2_slots.clone();
+                let window_kib = window_kib.clone();
+                let started = started_for_fetch.clone();
 
                 Box::pin(async move {
-                    let _r2_permit = r2_slots
-                        .acquire_owned()
+                    if req_start != index as u64 * eff_chunk_mib as u64 * 1_048_576 {
+                        return Err(DrillError::Download(
+                            "R2 只支持完整分块续传，无法按块内偏移读取".to_string(),
+                        ));
+                    }
+                    let _r2_permit = window_kib
+                        .clone()
+                        .acquire_many_owned(count.div_ceil(1024) as u32)
                         .await
-                        .map_err(|_| DrillError::Download("R2 窗口信号量已关闭".to_string()))?;
+                        .map_err(|_| {
+                            DrillError::Download("R2 分块清理未确认，已停止后续写入".to_string())
+                        })?;
 
+                    crate::cli::check_interrupt()?;
                     let part_url = format!("{base}/transfer/{job_id}/part/{index}");
                     let stage_payload = if upstream_headers.is_empty() {
                         json!({})
@@ -221,34 +284,35 @@ impl CfR2Relay {
                         json!({ "upstream_headers": upstream_headers })
                     };
 
-                    let post_resp = http
-                        .request(
-                            &part_url,
-                            Method::POST,
-                            Some(&stage_payload),
-                            None,
-                            Some(&auth),
-                            None,
-                            4 * 1024 * 1024,
-                            false,
-                        )
-                        .await?;
-                    if post_resp.status != 200 {
-                        if post_resp.status == 429 || post_resp.status >= 500 {
-                            return Err(DrillError::Retryable(format!(
-                                "R2 写入分块 {index} 临时失败：HTTP {}",
+                    started.store(true, Ordering::Release);
+                    let transfer: Result<_> = async {
+                        let post_resp = http
+                            .request(
+                                &part_url,
+                                Method::POST,
+                                Some(&stage_payload),
+                                None,
+                                Some(&auth),
+                                None,
+                                4 * 1024 * 1024,
+                                false,
+                            )
+                            .await?;
+                        if post_resp.status != 200 {
+                            if matches!(post_resp.status, 408 | 429 | 500..) {
+                                return Err(DrillError::Retryable(format!(
+                                    "R2 写入分块 {index} 临时失败：HTTP {}",
+                                    post_resp.status
+                                )));
+                            }
+                            return Err(DrillError::Download(format!(
+                                "R2 写入分块 {index} 失败：HTTP {}",
                                 post_resp.status
                             )));
                         }
-                        return Err(DrillError::Download(format!(
-                            "R2 写入分块 {index} 失败：HTTP {}",
-                            post_resp.status
-                        )));
-                    }
 
-                    // R2 GET returns full part (HTTP 200), so pass None for written_out to avoid partial offset persistence.
-                    let get_res = http
-                        .request_to_offset(
+                        // R2 GET returns full part (HTTP 200), so pass None for written_out to avoid partial offset persistence.
+                        http.request_to_offset(
                             &part_url,
                             Method::GET,
                             &data_path,
@@ -261,23 +325,37 @@ impl CfR2Relay {
                             None,
                             Some(on_bytes.as_ref()),
                         )
-                        .await;
+                        .await
+                    }
+                    .await;
 
-                    // Always delete staged R2 part immediately after consumption or failure before releasing slot.
-                    let _ = http
-                        .request(
-                            &part_url,
-                            Method::DELETE,
-                            None,
-                            None,
-                            Some(&auth),
-                            None,
-                            1024 * 1024,
-                            false,
-                        )
-                        .await;
-
-                    let get_resp = get_res?;
+                    // A timed-out POST may have reached R2. Never recycle capacity until cleanup.
+                    let mut cleaned = false;
+                    for _ in 0..2 {
+                        let resp = http
+                            .request(
+                                &part_url,
+                                Method::DELETE,
+                                None,
+                                None,
+                                Some(&auth),
+                                None,
+                                1024 * 1024,
+                                false,
+                            )
+                            .await;
+                        if resp.is_ok_and(|r| matches!(r.status, 200 | 204 | 404)) {
+                            cleaned = true;
+                            break;
+                        }
+                    }
+                    if !cleaned {
+                        window_kib.close();
+                        return Err(DrillError::Download(format!(
+                            "未确认 R2 分块 {index} 已清理，已停止后续写入"
+                        )));
+                    }
+                    let get_resp = transfer?;
                     if get_resp.bytes_written != count {
                         return Err(DrillError::Retryable(format!(
                             "R2 分块 {index} 落盘字节数不符（{}/{count}）",
@@ -289,34 +367,13 @@ impl CfR2Relay {
             },
         );
 
-        let http_cleanup = self.http.clone();
-        let base_cleanup = self.base.clone();
-        let auth_cleanup = self.auth_headers();
-        let job_id_cleanup = plan.job_id.clone();
-        let cleanup: CleanupFn = Box::new(move || {
-            Box::pin(async move {
-                let _ = http_cleanup
-                    .request(
-                        &format!("{base_cleanup}/transfer/{job_id_cleanup}"),
-                        Method::DELETE,
-                        None,
-                        None,
-                        Some(&auth_cleanup),
-                        None,
-                        1024 * 1024,
-                        false,
-                    )
-                    .await;
-            })
-        });
-
         let http_ip = self.http.clone();
         let get_edge_ip: EdgeIpGetter = Arc::new(move || http_ip.current_edge_ip());
         let http_rot = self.http.clone();
         let on_retry_rotate: EdgeIpRotator =
             Arc::new(move |failed| http_rot.rotate_edge_ip(failed));
 
-        run_chunked_download_with_options(
+        let result = run_chunked_download_with_options(
             output,
             plan.size,
             identity,
@@ -334,9 +391,34 @@ impl CfR2Relay {
                 on_retry_rotate: Some(on_retry_rotate),
                 recheck_source: None,
                 expected_sha256: target.expected_sha256.clone(),
-                on_complete_cleanup: Some(cleanup),
+                on_complete_cleanup: None,
             },
         )
-        .await
+        .await;
+        // The scheduler has drained all active tasks. Sweep the job on errors too.
+        let cleanup_started = Instant::now();
+        if started.load(Ordering::Acquire) {
+            let cleanup = self
+                .http
+                .request(
+                    &format!("{}/transfer/{}", self.base, plan.job_id),
+                    Method::DELETE,
+                    None,
+                    None,
+                    Some(&self.auth_headers()),
+                    None,
+                    1024 * 1024,
+                    false,
+                )
+                .await;
+            if !cleanup.is_ok_and(|r| matches!(r.status, 200 | 204 | 404)) {
+                eprintln!("警告：未确认 R2 任务清理结果，请检查中转存储");
+            }
+        }
+        let mut report = result?;
+        let elapsed = (cleanup_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        report.timings.cleanup_seconds += elapsed;
+        report.seconds_this_run += elapsed;
+        Ok(report)
     }
 }

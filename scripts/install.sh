@@ -6,6 +6,7 @@ REPO="wst-ki/drill-bit"
 VERSION="latest"
 INSTALL_DIR="${HOME}/.local/bin"
 BASE_URL=""
+FROM_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -14,9 +15,10 @@ Usage: install.sh [OPTIONS]
 Install the prebuilt Rust `drill` CLI binary from wst-ki/drill-bit GitHub Releases.
 
 Options:
-  --version <tag>   Release tag to install (default: latest, e.g. v0.3.1)
+  --version <tag>   Release tag to install (default: latest, e.g. v0.4.0)
   --dir <path>      Target bin directory (default: ~/.local/bin)
   --mirror <url>    Optional release download base URL prefix
+  --from-dir <path> Use an offline archive and SHA256SUMS.txt (requires --version)
   -h, --help        Show this help message
 
 Fallback if your OS/arch has no prebuilt archive:
@@ -37,6 +39,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --mirror)
       BASE_URL="${2:?--mirror requires a value}"
+      shift 2
+      ;;
+    --from-dir)
+      FROM_DIR="${2:?--from-dir requires a value}"
       shift 2
       ;;
     -h|--help)
@@ -75,7 +81,12 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-if ! command -v curl >/dev/null 2>&1; then
+if [ -n "$FROM_DIR" ] && { [ "$VERSION" = latest ] || [ -n "$BASE_URL" ]; }; then
+  echo "Use --from-dir with an explicit --version and without --mirror." >&2
+  exit 2
+fi
+
+if [ -z "$FROM_DIR" ] && ! command -v curl >/dev/null 2>&1; then
   echo "Error: curl is required to download release artifacts." >&2
   exit 1
 fi
@@ -84,13 +95,16 @@ if [ "$VERSION" = "latest" ]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
   TAG="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$TAG" ]; then
-    echo "Failed to resolve latest release tag from GitHub API; pass --version v0.3.1 explicitly." >&2
+    echo "Failed to resolve latest release tag from GitHub API; pass --version v0.4.0 explicitly." >&2
     exit 1
   fi
 else
   TAG="$VERSION"
 fi
 
+case "$TAG" in
+  ''|*[!a-zA-Z0-9._-]*) echo "Invalid release tag." >&2; exit 2 ;;
+esac
 ARCHIVE="drill-${TAG}-${TARGET}.tar.gz"
 if [ -n "$BASE_URL" ]; then
   DL_ROOT="${BASE_URL%/}"
@@ -104,9 +118,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Downloading ${ARCHIVE} (${TAG})..."
-curl -fL --retry 2 --proto '=https' "${DL_ROOT}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
-curl -fL --retry 2 --proto '=https' "${DL_ROOT}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+if [ -n "$FROM_DIR" ]; then
+  cp "${FROM_DIR}/${ARCHIVE}" "${TMPDIR}/${ARCHIVE}"
+  cp "${FROM_DIR}/SHA256SUMS.txt" "${TMPDIR}/SHA256SUMS.txt"
+else
+  echo "Downloading ${ARCHIVE} (${TAG})..."
+  curl -fL --retry 2 --proto '=https' "${DL_ROOT}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
+  curl -fL --retry 2 --proto '=https' "${DL_ROOT}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+fi
 
 EXPECTED_SHA="$(awk -v name="$ARCHIVE" '$2 == name || $2 == ("./" name) { print $1; exit }' "${TMPDIR}/SHA256SUMS.txt")"
 if [ -z "$EXPECTED_SHA" ]; then

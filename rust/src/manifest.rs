@@ -3,8 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::{publish_file, PendingFile};
 use crate::config::expand_tilde;
-use crate::error::Result;
+use crate::error::{DrillError, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedItem {
@@ -61,19 +62,40 @@ fn format_utc_epoch(secs: u64) -> String {
 }
 
 pub fn write_manifest(path: &Path, manifest: &StageManifest) -> Result<PathBuf> {
+    let text = serde_json::to_string_pretty(manifest)
+        .map_err(|e| DrillError::Config(format!("清单序列化失败: {e}")))?;
+    write_private_text(path, &text, true)
+}
+
+pub(crate) fn write_private_text(path: &Path, text: &str, replace: bool) -> Result<PathBuf> {
     let expanded = expand_tilde(path);
-    if let Some(parent) = expanded.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let abs = if expanded.is_absolute() {
         expanded
     } else {
         std::env::current_dir()?.join(expanded)
     };
-    let tmp = abs.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(manifest)
-        .map_err(|e| crate::error::DrillError::Config(format!("清单序列化失败: {e}")))?;
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &abs)?;
+    if let Some(parent) = abs.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+    }
+    if abs.is_symlink() || (abs.exists() && !abs.is_file()) {
+        return Err(DrillError::Download(format!(
+            "拒绝写入软链接或非普通文件: {}",
+            abs.display()
+        )));
+    }
+    let tmp = PendingFile::new(&abs, "stage")?;
+    std::fs::write(&tmp.0, text)?;
+    if replace {
+        std::fs::rename(&tmp.0, &abs)?;
+    } else {
+        publish_file(&tmp.0, &abs)?;
+    }
     Ok(abs)
 }

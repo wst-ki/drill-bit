@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "url": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/AOT.tif",
+      "output_name": "AOT.tif",
+      "size": 639732,
+      "sha256": "2ff6715137aeb57c35488a941afc9e89d4f728656392105be0d07c4c2d299cff"
+    },
+    {
+      "url": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/SCL.tif",
+      "output_name": "SCL.tif",
+      "size": 798395,
+      "sha256": "191c1b7c6f971da93bee11cf0a44dd801e7d8298cb55ba9a51eb085fc7bfc763"
+    },
+    {
+      "url": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/WVP.tif",
+      "output_name": "WVP.tif",
+      "size": 726865,
+      "sha256": "34700589bb1821d7db1054832fc79d3d8684a1284ca87818a221ee5adf562b27"
+    }
+  ]
+}

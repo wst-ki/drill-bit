@@ -43,9 +43,7 @@ async fn probe_single_origin(
     ca_file: Option<&Path>,
     allow_http: bool,
     resolve_ip: Option<&str>,
-    headers: Option<&HashMap<String, String>>,
     probe_mode: bool,
-    max_bytes: u64,
 ) -> Result<(Value, Option<Vec<u8>>)> {
     let origin = validate_base_origin(url, allow_http, "doctor-url")?;
     let rel = if path.starts_with('/') {
@@ -62,9 +60,9 @@ async fn probe_single_origin(
             Method::GET,
             None,
             None,
-            headers,
             None,
-            max_bytes,
+            None,
+            64 * 1024,
             probe_mode,
         )
         .await
@@ -108,9 +106,7 @@ async fn fetch_health_metadata(
         ca_file,
         allow_http,
         resolve_ip,
-        None,
         false,
-        64 * 1024,
     )
     .await?;
     let mut r2_enabled = None;
@@ -411,9 +407,7 @@ pub async fn run_doctor(opts: DoctorOptions<'_>) -> Result<(Value, i32)> {
             opts.ca_file,
             opts.allow_http,
             None,
-            None,
             true,
-            64 * 1024,
         )
         .await?;
         let ol_ranked = probe_edge_candidates(

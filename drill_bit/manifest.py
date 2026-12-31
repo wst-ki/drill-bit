@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .client import DownloadError, publish_file
 
 
 @dataclass
@@ -38,11 +41,25 @@ class StageManifest:
         }
 
 
-def write_manifest(path: Path, manifest: StageManifest) -> Path:
-    """Atomically persist a stage manifest JSON file."""
-    dest = path.expanduser().resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_text(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, dest)
+def write_private_text(path: Path, text: str, *, replace: bool) -> Path:
+    """Keep signed URLs and configuration private, including during partial writes."""
+    dest = path.expanduser().absolute()
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise DownloadError(f"拒绝写入软链接或非普通文件: {dest}")
+    fd, name = tempfile.mkstemp(prefix=".drill-stage-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        if replace:
+            os.replace(name, dest)
+        else:
+            publish_file(Path(name), dest)
+    finally:
+        Path(name).unlink(missing_ok=True)
     return dest
+
+
+def write_manifest(path: Path, manifest: StageManifest, *, replace: bool = True) -> Path:
+    """Atomically persist a stage manifest JSON file."""
+    return write_private_text(path, json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2), replace=replace)

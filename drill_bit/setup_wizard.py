@@ -21,6 +21,7 @@ from .config import (
     read_secret,
 )
 from .doctor import DEFAULT_DOCTOR_TARGET, format_doctor_report, run_doctor
+from .manifest import write_private_text
 from .source import validate_base_origin
 
 RELAY_MENU: tuple[tuple[str, str], ...] = (
@@ -32,28 +33,27 @@ RELAY_MENU: tuple[tuple[str, str], ...] = (
 )
 
 
-def _write_private_file(path: Path, content: str, *, mode: int = 0o600) -> None:
-    if path.is_symlink():
-        raise ConfigError(f"拒绝写入软链接目标: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    if tmp.is_symlink():
-        raise ConfigError(f"临时文件不得为软链接: {tmp}")
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    if os.name != "nt":
-        try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
-    os.replace(tmp, path)
+def config_output_path(output: Path, force: bool, *inputs: Path | None) -> Path:
+    """Check all output conflicts before writing a sibling credential file."""
+    dest = output.expanduser().absolute()
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise ConfigError(f"配置文件必须是普通文件: {dest}")
+    if dest.name.casefold() in ("transit.token", "openlist.pass") or any(
+        p is not None and p.expanduser().resolve() == dest.resolve() for p in inputs
+    ):
+        raise ConfigError("配置文件路径不能与凭据文件相同")
+    if dest.exists() and not force:
+        raise ConfigError(f"配置文件已存在，拒绝覆盖: {dest}（可用 --force 覆盖）")
+    return dest
+
+
+def _save_credential(dest: Path, content: str, source: Path | None, force: bool) -> None:
+    if dest.exists() and not force:
+        if (source is not None and not dest.is_symlink() and source.expanduser().resolve() == dest.resolve()
+                and (os.name == "nt" or not dest.stat().st_mode & 0o077)):
+            return
+        raise ConfigError(f"凭据文件已存在，请使用新目录或 --force: {dest}")
+    write_private_text(dest, content + "\n", replace=force)
 
 
 def _prompt(text: str, default: str = "") -> str:
@@ -101,9 +101,7 @@ def run_setup(
     skip_check: bool = False,
     allow_http: bool = False,
 ) -> tuple[dict[str, Any], int]:
-    dest = output.expanduser()
-    if dest.exists() and not force:
-        raise ConfigError(f"配置文件已存在，拒绝覆盖: {dest}（可用 --force 覆盖）")
+    dest = config_output_path(output, force, cf_token_file, password_file)
     if not 1 <= concurrency <= 16:
         raise ConfigError("concurrency 必须在 1..16 之间")
 
@@ -158,7 +156,7 @@ def run_setup(
             if "\n" in cf_token_val or "\r" in cf_token_val or not cf_token_val:
                 raise ConfigError("CF Worker TRANSIT_TOKEN 格式无效")
             token_file_saved = cfg_dir / "transit.token"
-            _write_private_file(token_file_saved, cf_token_val + "\n", mode=0o600)
+            _save_credential(token_file_saved, cf_token_val, cf_token_file, force)
         elif not non_interactive:
             raise ConfigError("缺少 CF Worker TRANSIT_TOKEN")
 
@@ -196,7 +194,7 @@ def run_setup(
                 pw_val = entered
         if pw_val is not None:
             password_file_saved = cfg_dir / "openlist.pass"
-            _write_private_file(password_file_saved, pw_val + "\n", mode=0o600)
+            _save_credential(password_file_saved, pw_val, password_file, force)
 
         if interactive and edge_race is None:
             eff_edge_race = _prompt_bool("3) 是否默认启用 --edge-race 自动优选边缘 IP？", True)
@@ -249,7 +247,7 @@ def run_setup(
         "low_speed_time": DEFAULT_LOW_SPEED_TIME,
         "relays": relays_cfg,
     }
-    _write_private_file(dest, json.dumps(config_data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    write_private_text(dest, json.dumps(config_data, ensure_ascii=False, indent=2) + "\n", replace=force)
 
     result: dict[str, Any] = {
         "config_path": str(dest),

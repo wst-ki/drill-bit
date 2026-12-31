@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote
 
 from ..client import (
     DownloadError,
     HttpClient,
+    HttpValidator,
     fetch_http_range_to_offset,
     probe_http_range,
+    probe_http_source,
     resolve_chunk_mib,
     run_chunked_download,
 )
@@ -39,10 +42,11 @@ class CfProxyRelay(RelayAdapter):
     def _proxy_url(self, upstream_url: str) -> str:
         return f"{self.base}/proxy?url={quote(upstream_url, safe='')}"
 
-    def _headers(self, target: SourceTarget) -> dict[str, str]:
+    def _headers(self, target: SourceTarget, validator: HttpValidator | None = None) -> dict[str, str]:
         headers = {"Authorization": f"Bearer {self.token}"}
-        if target.headers:
-            headers["X-Drill-Upstream-Headers"] = json.dumps(target.headers, separators=(",", ":"))
+        upstream = validator.pin(target.headers) if validator else target.headers
+        if upstream:
+            headers["X-Drill-Upstream-Headers"] = json.dumps(upstream, separators=(",", ":"))
         return headers
 
     def probe(self, target: SourceTarget) -> ProbeInfo:
@@ -75,21 +79,31 @@ class CfProxyRelay(RelayAdapter):
             raise DownloadError("cf-proxy 仅支持 HTTP(S) URL")
         proxy_url = self._proxy_url(target.source)
         headers = self._headers(target)
-        size, ranged = probe_http_range(self.http, proxy_url, headers=headers)
+        size, ranged, validator = probe_http_source(
+            self.http, proxy_url, headers=headers, retries=retries, shared_semaphore=shared_semaphore,
+        )
+        if validator:
+            headers = self._headers(target, validator)
         if target.expected_size is not None and target.expected_size != size:
             raise DownloadError(f"源大小与清单不一致：清单 {target.expected_size}，实际 {size}")
         if not ranged:
-            return download_single_stream(
-                self.http,
-                proxy_url,
-                output,
-                expected_size=size,
-                expected_sha256=target.expected_sha256,
-                headers=headers,
-            )
+            with shared_semaphore or nullcontext():
+                return download_single_stream(
+                    self.http,
+                    proxy_url,
+                    output,
+                    expected_size=size,
+                    expected_sha256=target.expected_sha256,
+                    headers=headers,
+                    validator=validator,
+                    retries=retries,
+                    shared_semaphore=shared_semaphore,
+                )
 
         eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
         identity = {"relay": self.name, "worker": self.base, "url": target.source, "size": size}
+        if validator:
+            identity["http_validator"] = vars(validator)
         return run_chunked_download(
             output=output,
             total_size=size,
@@ -105,6 +119,7 @@ class CfProxyRelay(RelayAdapter):
                 target_offset=offset,
                 headers=headers,
                 on_bytes=on_bytes,
+                validator=validator,
             ),
             chunk_mib=eff_chunk_mib,
             chunk_mode=chunk_mode,

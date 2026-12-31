@@ -12,7 +12,7 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 | 用户基础设施 | 推荐 `--relay` | 机制与约束 |
 |---|---|---|
 | 免费 CF 账号 + 可托管域名（**默认免 R2 · 速度首选**） | **`cf-proxy` + `--edge-race` / `--resolve-ip`** | 纯 Worker Range 透传流式代理，零 R2 存储、免绑卡即可部署；国内常规机房实测 **`19.5–63.8 MiB/s`**，广州受限出口实测 **`7.4 MiB/s`**（直连超时） |
-| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2` + `--edge-race`** | **128 MiB 分块、R2 峰值驻留上限 5 GiB**，逐块写入 R2 → 拉取校验 → 立即 `DELETE`；Rust 实测 **`4.6–9.5 MiB/s`**，适合需要 R2 分块缓冲场景 |
+| 免费 CF 账号 + 可托管域名 + 已开 R2 | **`cf-r2` + `--edge-race`** | `--chunk-mib auto` 自动选块，同一次 `pull` 的所有文件共用 `--max-inflight-gib`（默认 5 GiB），逐块取回后 `DELETE`。需为其他进程和历史残留留出容量 |
 | 仅有免费 CF 账号（无域名） | `*.workers.dev`（不推荐） | 实测在国内多地受限网络均不可达，仅限非受限网络或海外环境 |
 | 有 Colab + OneDrive（**零 CF · 零域名**） | **`colab-rclone`** (`stage` → `pull`) | **OneDrive 直接作为中转站**（国内多网络可直连），无需 CF/域名/OpenList；152 MiB 样本实测 **`8.6 MiB/s`**，支持 `--target 'onedrive:dir/file.tif'` 直接探测与拉取 |
 | 有 Colab + Google Drive / 受限出口 | **`colab-rclone`** (`stage`) → **`openlist`** (`pull`) | 先由 Colab + `rclone` 海外拉取并写入网盘生成 `staged_manifest.json`，再经 OpenList+CF 域名回拉（已有 `4.2+ TiB` 生产链实测峰值 `34.9–43.9 MiB/s`） |
@@ -26,7 +26,7 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 
 ## 2. 标准执行流程（先体检/探测，再传输）
 
-> 环境已安装 Rust 二进制 `drill` 时优先使用 `drill <子命令>`；无编译/二进制环境时使用 `python3 scripts/drill.py <子命令>`，参数、配置与 `.drill-parts/state.json` 断点格式完全兼容。
+> 先看 `drill --version`。以下流程适用于 0.4.0。优先使用同版本 Rust 二进制，旧二进制缺少所需参数时，在仓库根目录用 `python3 scripts/drill.py <子命令>`。两端共用 `.drill-parts/state.json`。
 
 0. **首次配置向导（`setup`）与一键体检（`doctor`）**：
    ```bash
@@ -59,7 +59,9 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --target 'https://example.org/dataset/scene.tif' \
      --output ./downloads/scene.tif
    ```
-   - 默认 `--chunk-mib auto`（按文件大小与并发度自动选择 `4–128 MiB`，并自动延续旧断点原分块大小）、`--storage-mode auto`（新任务默认单文件偏移直写 `data.downloading` 省一半磁盘，兼容旧版 `000000.part` 断点续传，遇到断流支持块内 `Range` 续传与备用边缘 IP 故障切换）、`--concurrency 4`（批量清单可用 `--file-concurrency 2..4 --skip-existing --continue-on-error`，失败项自动写入 `failed_manifest.json` 以便复跑）。
+   - 优先使用发布方提供的大小与摘要。单文件加 `--expected-size` 和 `--expected-sha256`，批量清单逐项填 `size`、`sha256` 并加 `--require-sha256`。缺少外部摘要时，请明确说明仅有本次传输的自校验，不能证明与发布方原件一致。
+   - 续传用 `--chunk-mib auto --storage-mode auto`。`direct`、`cf-proxy` 和 `openlist` 会核对可用的源版本和块内断点。R2 从未完成的整块重试。批量可用 `--file-concurrency 2 --concurrency 4 --skip-existing --continue-on-error`。`remote-size` 只代表大小匹配。
+   - 将 `pull` 的标准输出另存为私有 JSON，进度日志走标准错误。失败时按报告中的 `failed_manifest` 补拉，文件名可能带序号。验收使用原始完整清单，或用 `drill verify --list pull.json --out-dir ./downloads --require-sha256` 离线复核搬迁后的文件。报告中 `failed` 和 `source_failures` 必须都为零。
    - 远程 SSH 跑长任务请使用 `setsid drill pull ... --cf-token-file ~/.config/drill-bit/transit.token < /dev/null > drill.log 2>&1 &`，避免使用 `nohup` 或 `--cf-token-stdin`。
 4. **异步 `stage` + `pull`（Colab + OneDrive 零 CF 直拉，或转接 OpenList + CF）**：
    - 可直接使用交互式 Notebook [`relays/colab-rclone/drill_stage.ipynb`](relays/colab-rclone/drill_stage.ipynb)（支持 `--skip-existing`、`--sync-remote-manifest`、`--continue-on-error` 与小文件 `--pack-tar` 防 429）。
@@ -70,10 +72,11 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
      --rclone-remote onedrive:remote-sensing-staging \
      --out-dir ./stage-bundle
    ```
-   在 Colab 运行生成的 `drill_stage.py`（或 Notebook）产出 `staged_manifest.json` 后，本机执行：
+   在 Colab 用包内的 `stage_plan.json` 运行同版本 `drill_stage.py`，保留文件名和预期摘要。`stage` 默认拒绝覆盖任务包。只有明确需要更新时才用 `--force`。取回 `staged_manifest.json` 后，先检查 `incomplete_count`。缺项时优先用原计划和 `--skip-existing --sync-remote-manifest` 补齐。若只先取回已成功的文件，需显式加 `--continue-on-error`，并报告整批未完成。
    ```bash
    # 批量按 staged_manifest.json 拉取（支持 --skip-existing 与 --file-concurrency）
-   drill pull --relay colab-rclone --list staged_manifest.json --skip-existing --file-concurrency 2 --concurrency 4 --out-dir ./downloads
+   drill pull --relay colab-rclone --list staged_manifest.json --require-sha256 --skip-existing --file-concurrency 2 --concurrency 4 --out-dir ./downloads
+   drill verify --list staged_manifest.json --out-dir ./downloads --require-sha256
    drill probe --relay colab-rclone --target 'onedrive:remote-sensing-staging/scene.tif'
    ```
    若遇 Google Drive（国内不可直连）或受限机房直连 OneDrive 抖动，在 `stage` 时补 `--openlist-prefix /gdrive/...`，下半段改用 `--relay openlist --edge-race` 无缝接力即可。
@@ -88,5 +91,5 @@ description: 模块化大规模科研与遥感数据跨网获取工具（数据�
 ## 3. 安全与断点续传红线
 
 - **凭据不进命令行参数与 Git**：密码、Token、Cookie 仅通过 `--password-file` / `--cf-token-file` / `--*-stdin`（非交互管道）或环境变量传入，严禁写进仓库或回显到输出。
-- **不覆盖已有目标、不盲删断点**：输出文件已存在时拒绝覆盖；中断后重跑同一输出路径会自动复用 `.<filename>.drill-parts` 断点继续。
+- **保留原文件和断点**。按一次 Ctrl+C 后等待在途分块收尾，再重跑原命令。断点若记录 `requires_sha256`，续传也须提供可信整文件摘要。源版本冲突时用新路径。清单、报告、转存包和断点可能含签名地址，保存在私有目录。
 - **仅限合法公开或已授权数据**：遵守上游数据源、Cloudflare、Google Colab 及网盘服务条款；不绕过付费墙或未授权访问控制。

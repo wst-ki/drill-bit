@@ -162,11 +162,13 @@ def run_mock(*, file_count: int, file_kib: int, latency_ms: int) -> dict[str, An
             )
             skip_calls = [ln for ln in api_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             skipped_count = proc_skip.stdout.count("[skip]")
+            verified_count = proc_skip.stdout.count("remote-sha256")
             skip_check = {
-                "ok": proc_skip.returncode == 0 and skipped_count == file_count,
+                "ok": proc_skip.returncode == 0 and skipped_count == verified_count == file_count,
                 "rc": proc_skip.returncode,
                 "api_call_count": len(skip_calls),
                 "skipped_count": skipped_count,
+                "remote_sha256_count": verified_count,
             }
     finally:
         srv.shutdown()

@@ -20,18 +20,19 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,25 @@ def _safe_name_from_url(url: str) -> str:
     return name
 
 
+def _validate_task(task: StageTask) -> StageTask:
+    parsed = urlsplit(task.url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or "\\" in task.url or parsed.port == 0 or any(c.isspace() for c in parsed.netloc)
+            or any(ord(c) < 32 for c in task.url)):
+        raise ValueError("Expected an HTTP(S) URL without embedded credentials")
+    name = task.output_name
+    if (not name.strip() or name in (".", "..") or any(c in name for c in "/\\:")
+            or any(ord(c) < 32 for c in name)):
+        raise ValueError("output_name must be a single filename")
+    if task.expected_size is not None and (type(task.expected_size) is not int or not 0 <= task.expected_size < 2**64):
+        raise ValueError("size must be a non-negative integer")
+    digest = task.expected_sha256
+    if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+        raise ValueError("sha256 must contain exactly 64 hexadecimal digits")
+    return task
+
+
 def _disambiguate_name(base_name: str, used: set[str], url: str) -> str:
     if base_name not in used:
         used.add(base_name)
@@ -78,15 +98,23 @@ def _disambiguate_name(base_name: str, used: set[str], url: str) -> str:
     return candidate
 
 
-def load_stage_inputs(path: Path) -> list[StageTask]:
+def load_stage_inputs(path: Path, *, retry_info: dict | None = None) -> list[StageTask]:
     """Load plain-text URL list or JSON manifest into StageTask entries."""
-    raw_text = path.read_text(encoding="utf-8")
+    raw_text = path.read_text(encoding="utf-8-sig")
     stripped = raw_text.lstrip()
     used_names: set[str] = set()
     tasks: list[StageTask] = []
 
     if stripped.startswith("{") or stripped.startswith("["):
         payload = json.loads(raw_text)
+        if isinstance(payload, dict) and "incomplete_count" in payload:
+            if type(payload["incomplete_count"]) is not int or payload["incomplete_count"] != 0:
+                raise ValueError("Incomplete manifest. Use the original plan or the paired failed stage list")
+        if isinstance(payload, dict) and "retry_from" in payload and retry_info is not None:
+            retry = payload["retry_from"]
+            if not isinstance(retry, dict) or not isinstance(retry.get("manifest_name"), str) or not retry["manifest_name"]:
+                raise ValueError("Invalid retry checkpoint")
+            retry_info.update(retry)
         entries = payload.get("items") if isinstance(payload, dict) else payload
         if not isinstance(entries, list):
             raise ValueError("JSON manifest must contain an 'items' array")
@@ -104,17 +132,16 @@ def load_stage_inputs(path: Path) -> list[StageTask]:
             if not url_val or not isinstance(url_val, str):
                 raise ValueError("JSON manifest item missing url/source_url")
             url = url_val.strip()
-            raw_name = entry.get("output_name") or entry.get("output") or _safe_name_from_url(url)
-            safe_name = PurePosixPath(str(raw_name)).name
-            if not safe_name or safe_name in (".", ".."):
-                safe_name = _safe_name_from_url(url)
-            name = _disambiguate_name(safe_name, used_names, url)
-            size_val = entry.get("size")
-            exp_size = int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) and size_val >= 0 else None
-            sha_val = entry.get("sha256")
-            exp_sha = str(sha_val).strip() if isinstance(sha_val, str) and sha_val.strip() else None
-            tasks.append(StageTask(url=url, output_name=name, expected_size=exp_size, expected_sha256=exp_sha))
-        return tasks
+            raw_name = entry.get("output_name")
+            if raw_name is None:
+                raw_name = entry.get("output")
+            if raw_name is None:
+                raw_name = _safe_name_from_url(url)
+            if not isinstance(raw_name, str):
+                raise ValueError("Invalid output_name")
+            name = _disambiguate_name(raw_name, used_names, url)
+            tasks.append(StageTask(url, name, entry.get("size"), entry.get("sha256")))
+        return [_validate_task(task) for task in tasks]
 
     for raw in raw_text.splitlines():
         line = raw.strip()
@@ -122,7 +149,7 @@ def load_stage_inputs(path: Path) -> list[StageTask]:
             continue
         name = _disambiguate_name(_safe_name_from_url(line), used_names, line)
         tasks.append(StageTask(url=line, output_name=name))
-    return tasks
+    return [_validate_task(task) for task in tasks]
 
 
 def load_urls(path: Path) -> list[str]:
@@ -161,32 +188,40 @@ def _read_header_args(
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    if path.is_symlink():
+        raise ValueError(f"Refusing a symlink for {path.name}")
+    fd, name = tempfile.mkstemp(prefix=".drill-stage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def _rclone_bin() -> str:
     return shutil.which("rclone") or "rclone"
 
 
-def _rclone_stat_size(remote_path: str) -> int | None:
-    proc = subprocess.run(
-        [_rclone_bin(), "lsjson", "--stat", remote_path],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
+def _rclone_stat(remote_path: str, *, want_hash: bool) -> tuple[int, str | None] | None:
+    cmd = [_rclone_bin(), "lsjson", "--stat", remote_path]
+    if want_hash:
+        cmd += ["--hash-type", "sha256"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode in (3, 4):
         return None
+    if proc.returncode != 0:
+        raise RuntimeError(f"Unable to check remote file (rclone exit {proc.returncode})")
     try:
         meta = json.loads(proc.stdout)
-    except ValueError:
-        return None
-    if isinstance(meta, dict) and not meta.get("IsDir"):
-        size = meta.get("Size")
-        if isinstance(size, int) and size > 0:
-            return size
-    return None
+    except ValueError as exc:
+        raise RuntimeError("Invalid rclone stat output") from exc
+    if (not isinstance(meta, dict) or meta.get("IsDir") is not False
+            or type(meta.get("Size")) is not int or meta["Size"] < 0):
+        raise RuntimeError("Expected a remote file with a known size")
+    hashes = meta.get("Hashes") or {}
+    digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+    return meta["Size"], digest
 
 
 def _rclone_upload(local_file: Path, remote_dest: str, *, show_progress: bool = False) -> None:
@@ -202,7 +237,8 @@ def _rclone_upload(local_file: Path, remote_dest: str, *, show_progress: bool = 
     ]
     if show_progress:
         cmd.append("--progress")
-    subprocess.run(cmd, check=True)
+    if subprocess.run(cmd, check=False).returncode:
+        raise RuntimeError(f"rclone upload failed for {local_file.name}")
 
 
 def _curl_quoted(value: object) -> str:
@@ -218,19 +254,22 @@ def _curl_quoted(value: object) -> str:
 
 
 def _curl_download(url: str, local_file: Path, header_args: list[str]) -> None:
-    if not header_args:
-        cmd = ["curl", "-fsSL", "--retry", "3", "-o", str(local_file), url]
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"curl failed for {url} (exit {proc.returncode})")
-        return
-
-    # Pass headers via stdin --config - so secrets never appear in process argv or error logs.
+    # Signed URLs, like upstream headers, belong on stdin rather than in process arguments.
+    if not url.isascii() or " " in url:
+        parts = urlsplit(url)
+        safe = "/:[]@!$&'()*+,;=%"
+        url = urlunsplit((parts.scheme, parts.netloc, quote(parts.path, safe=safe),
+                          quote(parts.query, safe=safe + "?"), ""))
     cfg_lines = [
         "fail",
         "silent",
-        "show-error",
         "location",
+        "globoff",
+        'proto = "=http,https"',
+        'proto-redir = "=http,https"',
+        "connect-timeout = 20",
+        "speed-time = 60",
+        "speed-limit = 1024",
         "retry = 3",
         f"url = {_curl_quoted(url)}",
         f"output = {_curl_quoted(local_file)}",
@@ -244,7 +283,7 @@ def _curl_download(url: str, local_file: Path, header_args: list[str]) -> None:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"curl failed for {url} (exit {proc.returncode})")
+        raise RuntimeError(f"curl failed (exit {proc.returncode})")
 
 
 def _staged_path_for(name: str, remote_dir: str, openlist_prefix: str | None) -> str:
@@ -267,39 +306,118 @@ def _try_pull_existing_manifest(remote_dir: str, manifest_out: Path) -> None:
     if manifest_out.is_file():
         return
     remote_manifest = f"{remote_dir.rstrip('/')}/{manifest_out.name}"
-    proc = subprocess.run(
-        [
-            _rclone_bin(),
-            "copyto",
-            remote_manifest,
-            str(manifest_out),
-            "--retries",
-            "2",
-            "--low-level-retries",
-            "3",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode == 0 and manifest_out.is_file():
-        print(f"Loaded remote manifest checkpoint: {remote_manifest}", flush=True)
+    manifest_out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".drill-manifest-", dir=manifest_out.parent) as tmp:
+        local = Path(tmp) / manifest_out.name
+        proc = subprocess.run(
+            [_rclone_bin(), "copyto", remote_manifest, str(local), "--retries", "2", "--low-level-retries", "3"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode in (3, 4):
+            return
+        if proc.returncode != 0 or not local.is_file():
+            raise RuntimeError(f"Cannot read remote checkpoint (rclone exit {proc.returncode})")
+        _load_existing_manifest_items(local, remote_dir)
+        os.replace(local, manifest_out)
+    print(f"Loaded remote manifest checkpoint: {manifest_out.name}", flush=True)
 
 
-def _load_existing_manifest_items(manifest_out: Path) -> dict[tuple[str, str], dict]:
+def _load_existing_manifest_items(
+    manifest_out: Path, remote_dir: str, *, metadata: dict | None = None,
+) -> dict[tuple[str, str], dict]:
     if not manifest_out.is_file():
         return {}
-    try:
-        payload = json.loads(manifest_out.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        return {}
+    payload = json.loads(manifest_out.read_text(encoding="utf-8-sig"))
+    remote = payload.get("remote_target") if isinstance(payload, dict) else None
+    if not isinstance(remote, str) or remote.rstrip("/") != remote_dir.rstrip("/"):
+        raise ValueError("Manifest checkpoint belongs to a different remote, use a new manifest path")
+    items = payload.get("items")
+    pending = payload.get("pending_items", [])
+    if not isinstance(items, list) or not isinstance(pending, list):
+        raise ValueError("Invalid manifest checkpoint: missing items")
     out: dict[tuple[str, str], dict] = {}
-    for item in items:
-        if isinstance(item, dict) and item.get("source_url") and item.get("output_name"):
-            out[(str(item["source_url"]), str(item["output_name"]))] = item
+    for item in items + pending:
+        if not isinstance(item, dict) or not item.get("source_url") or not item.get("output_name"):
+            raise ValueError("Invalid manifest checkpoint item")
+        key = (str(item["source_url"]), str(item["output_name"]))
+        if key in out:
+            raise ValueError("Duplicate manifest checkpoint item")
+        out[key] = item
+    if metadata is not None:
+        metadata.update(payload)
     return out
+
+
+def _restore_retry_order(
+    tasks: list[StageTask], retry: dict, checkpoint: dict,
+) -> tuple[list[StageTask], set[int]]:
+    """Reconstruct the original order, but never silently redownload prior successes."""
+    completed = checkpoint.get("items", [])
+    slots, total = retry.get("positions"), retry.get("total")
+    if (not retry.get("run_id") or retry["run_id"] != checkpoint.get("run_id")
+            or type(total) is not int or total != len(completed) + len(tasks)
+            or checkpoint.get("incomplete_count") != len(tasks)
+            or not isinstance(slots, list) or len(slots) != len(tasks)
+            or any(type(i) is not int or not 1 <= i <= total for i in slots)
+            or slots != sorted(set(slots))):
+        raise ValueError("Missing, stale or incomplete retry checkpoint. Rerun the original plan with --skip-existing")
+    retry_tasks = dict(zip(slots, tasks))
+    confirmed = iter(completed)
+    ordered: list[StageTask] = []
+    recheck: set[int] = set()
+    for idx in range(1, total + 1):
+        if idx in retry_tasks:
+            ordered.append(retry_tasks[idx])
+        else:
+            item = next(confirmed)
+            url, name = item["source_url"], item["output_name"]
+            if not isinstance(url, str) or not isinstance(name, str) or item.get("size") is None:
+                raise ValueError("Invalid confirmed item in retry checkpoint")
+            ordered.append(_validate_task(StageTask(url, name, item["size"], item.get("sha256"))))
+            recheck.add(idx)
+    if len({t.output_name for t in ordered}) != total:
+        raise ValueError("Duplicate output name in retry checkpoint")
+    return ordered, recheck
+
+
+def _existing_entry(
+    url: str, name: str, remote_dir: str, openlist_prefix: str | None,
+    expected_size: int | None, expected_sha256: str | None, prev: dict,
+) -> dict | None:
+    prev_sha = prev.get("sha256")
+    if not isinstance(prev_sha, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", prev_sha):
+        prev_sha = None
+    wanted_sha = expected_sha256 or prev_sha
+    wanted_size = expected_size if expected_size is not None else prev.get("size")
+    remote = _rclone_stat(f"{remote_dir.rstrip('/')}/{name}", want_hash=bool(wanted_sha))
+    if remote is None:
+        return None
+    remote_size, remote_sha = remote
+    if wanted_size is not None and (type(wanted_size) is not int or remote_size != wanted_size):
+        raise RuntimeError(f"Remote size mismatch for {name}, refusing to skip")
+    if wanted_sha and remote_sha:
+        if not isinstance(remote_sha, str) or remote_sha.lower() != wanted_sha.lower():
+            raise RuntimeError(f"Remote SHA-256 mismatch for {name}, refusing to skip")
+        verified = "remote-sha256"
+    elif wanted_sha and prev_sha and prev_sha.lower() == wanted_sha.lower() and prev.get("size") == remote_size:
+        verified = "prior-sha256+remote-size"
+    elif wanted_size is not None and not wanted_sha:
+        verified = "remote-size"
+    else:
+        raise RuntimeError(f"Cannot verify existing remote file {name}, use a new remote path")
+    return {
+        "source_url": url,
+        "staged_path": _staged_path_for(name, remote_dir, openlist_prefix),
+        "output_name": name,
+        "size": remote_size,
+        "sha256": wanted_sha,
+        "skipped_existing": True,
+        "verified": verified,
+    }
+
+
+def _print_skip(entry: dict) -> None:
+    print(f"  [skip] {entry['output_name']} ({entry['size']} bytes, {entry['verified']})", flush=True)
 
 
 def stage_one(
@@ -313,6 +431,7 @@ def stage_one(
     work_dir: Path,
     header_args: list[str],
     skip_existing: bool = False,
+    recheck_only: bool = False,
     existing_items: dict[tuple[str, str], dict] | None = None,
     show_progress: bool = False,
 ) -> dict:
@@ -320,24 +439,14 @@ def stage_one(
     remote_dest = f"{remote_dir.rstrip('/')}/{name}"
     staged_path = _staged_path_for(name, remote_dir, openlist_prefix)
 
-    if skip_existing:
-        if existing_items and (url, name) in existing_items:
-            prev = dict(existing_items[(url, name)])
-            prev_size = prev.get("size")
-            if expected_size is None or prev_size == expected_size:
-                print(f"  [skip] already in manifest: {name}", flush=True)
-                return prev
-        remote_size = _rclone_stat_size(remote_dest)
-        if remote_size is not None and (expected_size is None or remote_size == expected_size):
-            print(f"  [skip] already on remote ({remote_size} bytes): {name}", flush=True)
-            return {
-                "source_url": url,
-                "staged_path": staged_path,
-                "output_name": name,
-                "size": remote_size,
-                "sha256": expected_sha256,
-                "skipped_existing": True,
-            }
+    if skip_existing or recheck_only:
+        prev = (existing_items or {}).get((url, name), {})
+        existing = _existing_entry(url, name, remote_dir, openlist_prefix, expected_size, expected_sha256, prev)
+        if existing:
+            _print_skip(existing)
+            return existing
+        if recheck_only:
+            raise RuntimeError(f"Previously staged file {name} is missing, rerun the original plan with --skip-existing")
 
     local_file = work_dir / name
     try:
@@ -362,6 +471,13 @@ def stage_one(
     }
 
 
+def _archive_name(name: str) -> str:
+    if (not name.strip() or name in (".", "..") or any(c in name for c in "/\\:")
+            or any(ord(c) < 32 for c in name)):
+        raise ValueError("--pack-tar requires a single filename")
+    return name if name.endswith(".tar") else name + ".tar"
+
+
 def stage_pack_tar(
     tasks: list[StageTask],
     archive_name: str,
@@ -371,12 +487,27 @@ def stage_pack_tar(
     work_dir: Path,
     header_args: list[str],
     continue_on_error: bool = False,
+    skip_existing: bool = False,
+    existing_items: dict[tuple[str, str], dict] | None = None,
 ) -> tuple[dict | None, list[dict]]:
-    safe_archive = PurePosixPath(archive_name).name
-    if not safe_archive or safe_archive in (".", ".."):
-        raise ValueError(f"Invalid --pack-tar archive name: {archive_name}")
-    if not safe_archive.endswith(".tar"):
-        safe_archive = f"{safe_archive}.tar"
+    safe_archive = _archive_name(archive_name)
+    if skip_existing:
+        url = f"pack-tar://{safe_archive}"
+        prev = (existing_items or {}).get((url, safe_archive), {})
+        existing = _existing_entry(url, safe_archive, remote_dir, openlist_prefix, None, None, prev)
+        if existing:
+            members = prev.get("members")
+            if not isinstance(members, list) or len(members) != len(tasks) or not existing["sha256"]:
+                raise RuntimeError("Cannot verify archive members, choose a new --pack-tar filename")
+            for task, member in zip(tasks, members):
+                if (not isinstance(member, dict) or member.get("source_url") != task.url
+                        or member.get("output_name") != task.output_name
+                        or (task.expected_size is not None and task.expected_size != member.get("size"))
+                        or (task.expected_sha256 and task.expected_sha256.lower() != member.get("sha256"))):
+                    raise RuntimeError("Archive inputs changed, choose a new --pack-tar filename")
+            existing["members"] = members
+            _print_skip(existing)
+            return existing, []
 
     tar_path = work_dir / safe_archive
     members: list[dict] = []
@@ -453,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bearer-file", type=Path, default=None, help="File containing upstream Bearer token (0600)")
     parser.add_argument("--header-file", type=Path, default=None, help="File containing extra curl headers (one per line)")
     parser.add_argument("--workers", type=int, default=1, help="Bounded concurrent staging workers (1..4, default 1)")
-    parser.add_argument("--skip-existing", action="store_true", help="Skip items already in manifest or on remote")
+    parser.add_argument("--skip-existing", action="store_true", help="Recheck remote files before skipping, including packed archives")
     parser.add_argument("--sync-remote-manifest", action="store_true", help="Pull existing manifest at startup and push after each item")
     parser.add_argument("--continue-on-error", action="store_true", help="Record failed items to failed_stage.json and continue")
     parser.add_argument("--pack-tar", default=None, help="Pack all files into a single uncompressed .tar archive before upload")
@@ -473,7 +604,8 @@ def main(argv: list[str] | None = None) -> int:
             bearer_file=args.bearer_file,
             header_file=args.header_file,
         )
-        tasks = load_stage_inputs(args.urls_file)
+        retry_info: dict = {}
+        tasks = load_stage_inputs(args.urls_file, retry_info=retry_info)
     except (OSError, ValueError) as exc:
         print(f"Input error: {exc}", file=sys.stderr)
         return 2
@@ -482,145 +614,162 @@ def main(argv: list[str] | None = None) -> int:
         print("No URLs or items found in input file.", file=sys.stderr)
         return 2
 
-    manifest_out = args.manifest_out
-    if args.sync_remote_manifest:
-        _try_pull_existing_manifest(args.remote, manifest_out)
-    existing_items = _load_existing_manifest_items(manifest_out) if args.skip_existing else {}
+    try:
+        return _stage_batch(args, tasks, header_args, retry_info)
+    except (OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
+        print(f"Stage stopped: {exc}", file=sys.stderr)
+        return 1
 
+
+def _stage_batch(args: argparse.Namespace, tasks: list[StageTask], header_args: list[str], retry: dict) -> int:
+    remote = args.remote.rstrip("/")
+    if not remote or remote.startswith("-") or ":" not in remote or any(ord(c) < 32 for c in remote):
+        raise ValueError("--remote requires an rclone remote such as drive:staging")
+    manifest = args.manifest_out
+    run_id = os.environ.get("DRILL_STAGE_RUN_ID") or uuid.uuid4().hex
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise ValueError("Invalid DRILL_STAGE_RUN_ID")
+    failed = args.failed_out or manifest.with_name("failed_stage.json")
+    protected = {p.resolve() for p in (args.urls_file, args.bearer_file, args.header_file) if p is not None}
+    if manifest.is_symlink() or manifest.resolve() in protected:
+        raise ValueError("Manifest path conflicts with input or authentication file")
+    protected.add(manifest.resolve())
+    if args.continue_on_error:
+        if args.failed_out:
+            if failed.resolve() in protected or failed.is_symlink() or failed.exists():
+                raise ValueError("--failed-out must be a new path distinct from input and output")
+        else:
+            n = 0
+            while failed.resolve() in protected or failed.exists() or failed.is_symlink():
+                n += 1
+                failed = manifest.with_name(f"failed_stage.{n}.json")
+    archive = _archive_name(args.pack_tar) if args.pack_tar else None
+    merge = retry.get("manifest_name") == manifest.name
+    if merge and (retry.get("archive") or archive or retry.get("remote_target") != remote
+                  or retry.get("openlist_prefix") != args.openlist_prefix):
+        raise ValueError("Cannot merge different destinations or packed subsets. Choose a new --manifest-out")
+    if archive and archive == retry.get("archive") and retry.get("remote_target") == remote:
+        raise ValueError("Choose a new --pack-tar filename for a partial retry")
+    if args.sync_remote_manifest or merge:
+        _try_pull_existing_manifest(remote, manifest)
+    metadata: dict = {}
+    old = _load_existing_manifest_items(manifest, remote, metadata=metadata) if (
+        args.skip_existing or args.sync_remote_manifest or merge
+    ) else {}
+    recheck: set[int] = set()
+    if merge:
+        tasks, recheck = _restore_retry_order(tasks, retry, metadata)
+    names = {archive} if archive else {t.output_name for t in tasks}
+    if manifest.name in names:
+        raise ValueError("Manifest name conflicts with staged data")
+    previous = old if args.skip_existing or merge else {}
+    active = ({(f"pack-tar://{name}", name) for name in names} if args.pack_tar
+              else {(task.url, task.output_name) for task in tasks})
+    if old.keys() - active:
+        raise ValueError("Existing manifest contains other files. Use the original plan or a new --manifest-out")
+    remaining = {key: entry for key, entry in previous.items() if key in active}
     free_gib = shutil.disk_usage(tempfile.gettempdir()).free / (1024 ** 3)
     print(f"Temp disk free: {free_gib:.1f} GiB | items: {len(tasks)} | workers: {args.workers}", flush=True)
 
-    items: list[dict] = []
-    failures: list[dict] = []
-    lock = threading.Lock()
+    results: dict[int, dict] = {}
+    failures: dict[int, dict] = {}
+    sync_error = None
+    dirty = False
 
-    def _flush_manifest(push_remote: bool) -> None:
-        manifest = _build_manifest_dict(args.remote, args.openlist_prefix, items)
-        _atomic_write_json(manifest_out, manifest)
-        if push_remote:
-            _rclone_upload(manifest_out, f"{args.remote.rstrip('/')}/{manifest_out.name}", show_progress=False)
+    def save_success(idx: int, entry: dict) -> None:
+        nonlocal dirty, sync_error
+        results[idx] = entry
+        remaining.pop((entry["source_url"], entry["output_name"]), None)
+        doc = _build_manifest_dict(remote, args.openlist_prefix, [results[i] for i in sorted(results)])
+        doc["run_id"] = run_id
+        confirmed = len(entry["members"]) if args.pack_tar else len(results)
+        doc["incomplete_count"] = len(tasks) - confirmed
+        if remaining:
+            # Survive a second disconnect before rechecking every prior file. Only
+            # freshly confirmed entries appear in the client-facing "items" list.
+            doc["pending_items"] = list(remaining.values())
+        _atomic_write_json(manifest, doc)
+        dirty = True
+        if args.sync_remote_manifest and sync_error is None and not entry.get("skipped_existing"):
+            try:
+                _rclone_upload(manifest, f"{remote}/{manifest.name}")
+                dirty = False
+            except (OSError, RuntimeError) as exc:
+                # The data has already been uploaded. Drain running transfers,
+                # save their receipts locally, and never label them data failures.
+                sync_error = exc
+
+    def save_failures() -> None:
+        if args.continue_on_error:
+            doc = {
+                "version": 1, "created_at": _utc_now(), "items": [failures[i] for i in sorted(failures)],
+            }
+            if len(failures) < len(tasks):
+                doc["retry_from"] = {
+                    "run_id": run_id, "manifest_name": manifest.name, "remote_target": remote,
+                    "openlist_prefix": args.openlist_prefix, "archive": archive,
+                    "total": len(tasks), "positions": sorted(failures),
+                }
+            _atomic_write_json(failed, doc)
 
     with tempfile.TemporaryDirectory(prefix="drill-stage-") as tmp:
         work_dir = Path(tmp)
         if args.pack_tar:
-            entry, pack_failures = stage_pack_tar(
-                tasks,
-                args.pack_tar,
-                args.remote,
-                openlist_prefix=args.openlist_prefix,
-                work_dir=work_dir,
-                header_args=header_args,
-                continue_on_error=args.continue_on_error,
+            entry, errors = stage_pack_tar(
+                tasks, args.pack_tar, remote, openlist_prefix=args.openlist_prefix, work_dir=work_dir,
+                header_args=header_args, continue_on_error=args.continue_on_error,
+                skip_existing=args.skip_existing, existing_items=previous,
             )
-            failures.extend(pack_failures)
+            if errors:
+                failures.update(enumerate(errors, 1))
+                save_failures()
             if entry is not None:
-                items.append(entry)
-                _flush_manifest(push_remote=args.sync_remote_manifest)
-        elif args.workers == 1:
-            for idx, task in enumerate(tasks, 1):
-                print(f"[{idx}/{len(tasks)}] Staging {task.url}", flush=True)
-                try:
-                    entry = stage_one(
-                        task.url,
-                        args.remote,
-                        output_name=task.output_name,
-                        expected_size=task.expected_size,
-                        expected_sha256=task.expected_sha256,
-                        openlist_prefix=args.openlist_prefix,
-                        work_dir=work_dir,
-                        header_args=header_args,
-                        skip_existing=args.skip_existing,
-                        existing_items=existing_items,
-                        show_progress=True,
-                    )
-                    items.append(entry)
-                    if args.sync_remote_manifest:
-                        _flush_manifest(push_remote=True)
-                except Exception as exc:
-                    if not args.continue_on_error:
-                        if items:
-                            _flush_manifest(push_remote=False)
-                        print(f"Stage failed on {task.output_name}: {exc}", file=sys.stderr)
-                        return 1
-                    print(f"  [failed] {task.output_name}: {exc}", file=sys.stderr, flush=True)
-                    failures.append(
-                        {
-                            "url": task.url,
-                            "output_name": task.output_name,
-                            "size": task.expected_size,
-                            "sha256": task.expected_sha256,
-                            "error": str(exc),
-                        }
-                    )
+                save_success(1, entry)
         else:
-            def _run_indexed(idx: int, task: StageTask) -> tuple[int, dict]:
-                print(f"[{idx}/{len(tasks)}] Staging {task.url}", flush=True)
-                entry = stage_one(
-                    task.url,
-                    args.remote,
-                    output_name=task.output_name,
-                    expected_size=task.expected_size,
-                    expected_sha256=task.expected_sha256,
-                    openlist_prefix=args.openlist_prefix,
-                    work_dir=work_dir,
-                    header_args=header_args,
-                    skip_existing=args.skip_existing,
-                    existing_items=existing_items,
-                    show_progress=False,
-                )
-                return idx, entry
-
-            results_by_idx: dict[int, dict] = {}
+            jobs = iter(enumerate(tasks, 1))
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                fut_map = {pool.submit(_run_indexed, idx, task): (idx, task) for idx, task in enumerate(tasks, 1)}
-                for fut in as_completed(fut_map):
-                    idx, task = fut_map[fut]
-                    try:
-                        done_idx, entry = fut.result()
-                        with lock:
-                            results_by_idx[done_idx] = entry
-                            items[:] = [results_by_idx[k] for k in sorted(results_by_idx)]
-                            if args.sync_remote_manifest:
-                                _flush_manifest(push_remote=True)
-                    except Exception as exc:
-                        if not args.continue_on_error:
-                            for pending in fut_map:
-                                pending.cancel()
-                            with lock:
-                                if items:
-                                    _flush_manifest(push_remote=False)
-                            print(f"Stage failed on {task.output_name}: {exc}", file=sys.stderr)
-                            return 1
-                        print(f"  [failed] {task.output_name}: {exc}", file=sys.stderr, flush=True)
-                        with lock:
-                            failures.append(
-                                {
-                                    "url": task.url,
-                                    "output_name": task.output_name,
-                                    "size": task.expected_size,
-                                    "sha256": task.expected_sha256,
-                                    "error": str(exc),
-                                }
-                            )
+                running = {}
+                while True:
+                    while (len(running) < args.workers and sync_error is None
+                           and (not failures or args.continue_on_error)):
+                        job = next(jobs, None)
+                        if job is None:
+                            break
+                        idx, task = job
+                        print(f"[{idx}/{len(tasks)}] Staging {task.output_name}", flush=True)
+                        future = pool.submit(
+                            stage_one, task.url, remote, output_name=task.output_name,
+                            expected_size=task.expected_size, expected_sha256=task.expected_sha256,
+                            openlist_prefix=args.openlist_prefix, work_dir=work_dir, header_args=header_args,
+                            skip_existing=args.skip_existing, recheck_only=idx in recheck,
+                            existing_items=previous, show_progress=args.workers == 1,
+                        )
+                        running[future] = job
+                    if not running:
+                        break
+                    done, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        idx, task = running.pop(future)
+                        try:
+                            entry = future.result()
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            print(f"  [failed] {task.output_name}: {exc}", file=sys.stderr, flush=True)
+                            failures[idx] = {
+                                "url": task.url, "output_name": task.output_name, "size": task.expected_size,
+                                "sha256": task.expected_sha256, "error": str(exc),
+                            }
+                            save_failures()
+                        else:
+                            save_success(idx, entry)
 
-    _flush_manifest(push_remote=True)
-
-    if failures:
-        failed_out = args.failed_out or (manifest_out.parent / "failed_stage.json")
-        _atomic_write_json(
-            failed_out,
-            {
-                "version": 1,
-                "created_at": _utc_now(),
-                "items": failures,
-            },
-        )
-        print(f"Wrote failed manifest: {failed_out} ({len(failures)} failed).", file=sys.stderr)
-        print(f"Done with failures. Wrote {manifest_out} ({len(items)} succeeded, {len(failures)} failed).")
-        return 1
-
-    print(f"Done. Wrote {manifest_out} ({len(items)} items).")
-    return 0
+    if sync_error is not None:
+        raise RuntimeError(f"Manifest sync failed, local progress is saved in {manifest}: {sync_error}")
+    if dirty:
+        _rclone_upload(manifest, f"{remote}/{manifest.name}")
+    if failures and args.continue_on_error:
+        print(f"Wrote failed manifest: {failed} ({len(failures)} failed).", file=sys.stderr)
+    print(f"Done. {len(results)} staged, {len(failures)} failed.")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

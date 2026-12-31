@@ -1,17 +1,10 @@
 use clap::Parser;
-use drill_bit::cli::{run, Cli};
+use drill_bit::cli::{run_interruptible, Cli};
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let res = tokio::select! {
-        r = run(cli) => r,
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("已中断；已完成分块保留在 .drill-parts，可重跑续传");
-            std::process::exit(130);
-        }
-    };
-    match res {
+    match run_interruptible(cli).await {
         Ok(code) => std::process::exit(code),
         Err(err) => {
             eprintln!("{err}");

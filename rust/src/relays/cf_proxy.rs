@@ -7,12 +7,12 @@ use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
 use crate::client::{
-    fetch_http_range_to_offset, probe_http_range, resolve_chunk_mib,
+    fetch_http_range_to_offset, probe_http_range, probe_http_source, resolve_chunk_mib,
     run_chunked_download_with_options, ChunkedDownloadOptions, DirectPartFetchFn, DownloadReport,
     EdgeIpGetter, EdgeIpRotator, HttpClient,
 };
 use crate::error::{DrillError, Result};
-use crate::relays::direct::download_single_stream;
+use crate::relays::direct::download_single_stream_retry;
 use crate::relays::ProbeInfo;
 use crate::source::{validate_base_origin, SourceTarget, TargetKind};
 
@@ -26,7 +26,9 @@ impl CfProxyRelay {
     pub fn new(http: HttpClient, worker_url: &str, token: &str, allow_http: bool) -> Result<Self> {
         let base = validate_base_origin(worker_url, allow_http, "worker-url")?;
         if token.is_empty() {
-            return Err(DrillError::Download("cf-proxy 需要 TRANSIT_TOKEN".to_string()));
+            return Err(DrillError::Download(
+                "cf-proxy 需要 TRANSIT_TOKEN".to_string(),
+            ));
         }
         Ok(Self {
             http,
@@ -42,7 +44,10 @@ impl CfProxyRelay {
 
     fn build_headers(&self, target: &SourceTarget) -> Result<HashMap<String, String>> {
         let mut headers = HashMap::new();
-        headers.insert("Authorization".to_string(), format!("Bearer {}", self.token));
+        headers.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", self.token),
+        );
         if !target.headers.is_empty() {
             let encoded = serde_json::to_string(&target.headers)
                 .map_err(|e| DrillError::Download(format!("请求头编码失败: {e}")))?;
@@ -53,7 +58,9 @@ impl CfProxyRelay {
 
     pub async fn probe(&self, target: &SourceTarget) -> Result<ProbeInfo> {
         if target.kind != TargetKind::Http {
-            return Err(DrillError::Download("cf-proxy 仅支持 HTTP(S) URL".to_string()));
+            return Err(DrillError::Download(
+                "cf-proxy 仅支持 HTTP(S) URL".to_string(),
+            ));
         }
         let proxy_url = self.proxy_url(&target.source);
         let hdrs = self.build_headers(target)?;
@@ -75,8 +82,17 @@ impl CfProxyRelay {
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
-        self.pull_with_options(target, output, chunk_mib, concurrency, retries, "auto", None, "")
-            .await
+        self.pull_with_options(
+            target,
+            output,
+            chunk_mib,
+            concurrency,
+            retries,
+            "auto",
+            None,
+            "",
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -92,11 +108,20 @@ impl CfProxyRelay {
         progress_prefix: &str,
     ) -> Result<DownloadReport> {
         if target.kind != TargetKind::Http {
-            return Err(DrillError::Download("cf-proxy 仅支持 HTTP(S) URL".to_string()));
+            return Err(DrillError::Download(
+                "cf-proxy 仅支持 HTTP(S) URL".to_string(),
+            ));
         }
         let proxy_url = self.proxy_url(&target.source);
-        let hdrs = self.build_headers(target)?;
-        let (size, ranged) = probe_http_range(&self.http, &proxy_url, Some(&hdrs)).await?;
+        let mut hdrs = self.build_headers(target)?;
+        let (size, ranged, validator) =
+            probe_http_source(&self.http, &proxy_url, Some(&hdrs), retries).await?;
+        if let Some(v) = &validator {
+            let mut pinned = target.clone();
+            v.pin(&mut pinned.headers);
+            hdrs = self.build_headers(&pinned)?;
+        }
+        let http = self.http.for_source(validator.clone());
         if let Some(exp) = target.expected_size {
             if exp != size {
                 return Err(DrillError::Download(format!(
@@ -105,25 +130,37 @@ impl CfProxyRelay {
             }
         }
         if !ranged {
-            return download_single_stream(
-                &self.http,
+            let _slot = match shared_semaphore {
+                Some(sem) => Some(
+                    sem.acquire_owned()
+                        .await
+                        .map_err(|_| DrillError::Download("并发调度已取消".to_string()))?,
+                ),
+                None => None,
+            };
+            return download_single_stream_retry(
+                &http,
                 &proxy_url,
                 output,
                 Some(size),
                 target.expected_sha256.as_deref(),
                 Some(&hdrs),
+                retries,
+                None,
             )
             .await;
         }
 
         let (eff_chunk_mib, chunk_mode) = resolve_chunk_mib(output, size, concurrency, chunk_mib);
-        let identity = json!({
+        let mut identity = json!({
             "relay": "cf-proxy",
             "worker": self.base,
             "url": target.source,
             "size": size,
         });
-        let http = self.http.clone();
+        if let Some(v) = validator {
+            identity["http_validator"] = json!(v);
+        }
         let fetch_direct: DirectPartFetchFn = Arc::new(
             move |_idx, start, end, count, data_path, offset, written_out, on_bytes| {
                 let http = http.clone();

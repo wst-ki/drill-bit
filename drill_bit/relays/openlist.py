@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -10,11 +11,13 @@ from ..client import (
     DownloadError,
     HttpClient,
     fetch_http_range_to_offset,
+    probe_http_source,
     resolve_chunk_mib,
     run_chunked_download,
 )
 from ..source import SourceTarget, validate_base_origin
 from .base import ProbeInfo, RelayAdapter
+from .direct import download_single_stream
 
 
 class OpenListRelay(RelayAdapter):
@@ -54,18 +57,28 @@ class OpenListRelay(RelayAdapter):
             raise DownloadError(f"OpenList {route} 失败：HTTP {resp.status}，code {resp.rc}")
         try:
             body = json.loads(resp.data)
+            if not isinstance(body, dict):
+                raise DownloadError("OpenList API 响应格式不符")
             if body.get("code") != 200 or not isinstance(body.get("data"), dict):
-                raise DownloadError(f"OpenList {route} 返回异常 code={body.get('code')}")
+                code = body.get("code")
+                raise DownloadError(f"OpenList {route} 返回异常 code={code if type(code) is int else 'invalid'}")
             return body["data"]
         except (ValueError, TypeError) as exc:
             raise DownloadError("OpenList API 响应格式不符") from exc
 
     def _resolve_source(self, path: str) -> tuple[dict, str]:
         data = self._api("/api/fs/get", {"path": path, "password": self.path_password})
-        if data.get("is_dir") or not isinstance(data.get("size"), int) or data["size"] < 0 or not data.get("modified"):
+        if (data.get("is_dir") is not False or type(data.get("size")) is not int or not 0 <= data["size"] < 2**64
+                or not isinstance(data.get("modified"), str) or not data["modified"].strip()):
             raise DownloadError("OpenList 路径必须是有效文件（不能是目录）")
-        signed_url = urljoin(self.base + "/", data.get("raw_url") or "")
-        parsed = urlsplit(signed_url)
+        raw_url = data.get("raw_url")
+        if (not isinstance(raw_url, str) or "\\" in raw_url or any(ord(c) < 32 for c in raw_url)):
+            raise DownloadError("OpenList raw_url 无效")
+        try:
+            signed_url = urljoin(self.base + "/", raw_url)
+            parsed = urlsplit(signed_url)
+        except ValueError as exc:
+            raise DownloadError("OpenList raw_url 无效") from exc
         if (
             (parsed.scheme, parsed.netloc) != self.origin
             or not parsed.path.startswith(("/api/p/", "/p/"))
@@ -105,12 +118,15 @@ class OpenListRelay(RelayAdapter):
     def probe(self, target: SourceTarget) -> ProbeInfo:
         if target.kind != "openlist":
             raise DownloadError("openlist 模块需要以 '/' 开头的 OpenList 挂载路径")
-        meta, _ = self._resolve_source(target.source)
+        meta, url = self._resolve_source(target.source)
+        size, ranged, _ = probe_http_source(self.http, url)
+        if meta["size"] != size:
+            raise DownloadError("OpenList 元数据与签名链接的大小不一致")
         return ProbeInfo(
             relay=self.name,
             target=target.source,
-            size=int(meta["size"]),
-            ranged=True,
+            size=size,
+            ranged=ranged,
             note="signed same-origin /api/p/ or /p/ link",
         )
 
@@ -128,10 +144,32 @@ class OpenListRelay(RelayAdapter):
     ) -> dict:
         if target.kind != "openlist":
             raise DownloadError("openlist 模块需要以 '/' 开头的 OpenList 挂载路径")
-        identity, signed_url = self._resolve_source(target.source)
-        size = int(identity["size"])
+        metadata, signed_url = self._resolve_source(target.source)
+        size = metadata["size"]
         if target.expected_size is not None and target.expected_size != size:
             raise DownloadError(f"文件大小与清单不一致：清单 {target.expected_size}，实际 {size}")
+        source_size, ranged, validator = probe_http_source(
+            self.http, signed_url, retries=retries, shared_semaphore=shared_semaphore,
+        )
+        if size != source_size:
+            raise DownloadError("OpenList 元数据与签名链接的大小不一致")
+
+        def recheck() -> None:
+            if self._resolve_source(target.source)[0] != metadata:
+                raise DownloadError("OpenList 下载前后源元数据发生变化，拒绝交付")
+
+        # The signed link can expire. Only stable file metadata belongs in a checkpoint.
+        headers = validator.pin({}) if validator else {}
+        if not ranged:
+            with shared_semaphore or nullcontext():
+                return download_single_stream(
+                    self.http, signed_url, output, expected_size=size, expected_sha256=target.expected_sha256,
+                    headers=headers, validator=validator, retries=retries, shared_semaphore=shared_semaphore,
+                    recheck=recheck,
+                )
+        identity = dict(metadata)
+        if validator:
+            identity["http_validator"] = vars(validator)
         eff_chunk_mib, chunk_mode = resolve_chunk_mib(output, size, concurrency, chunk_mib)
         return run_chunked_download(
             output=output,
@@ -146,6 +184,8 @@ class OpenListRelay(RelayAdapter):
                 total_size=size,
                 target=data_path,
                 target_offset=offset,
+                headers=headers,
+                validator=validator,
                 on_bytes=on_bytes,
             ),
             chunk_mib=eff_chunk_mib,
@@ -157,6 +197,6 @@ class OpenListRelay(RelayAdapter):
             progress_prefix=progress_prefix,
             get_edge_ip=self.http.current_edge_ip,
             on_retry_rotate=self.http.rotate_edge_ip,
-            recheck_source=lambda: self._resolve_source(target.source)[0],
+            recheck_source=recheck,
             expected_sha256=target.expected_sha256,
         )

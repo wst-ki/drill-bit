@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::client::{sha256_file, HttpClient};
+use crate::client::{publish_file, sha256_file, HttpClient, PendingFile};
 use crate::config::{
     default_config_path, expand_tilde, load_effective_config, read_secret, AppConfig,
     ChunkSizeSetting, DEFAULT_CONCURRENCY, DEFAULT_LOW_SPEED_LIMIT, DEFAULT_LOW_SPEED_TIME,
@@ -21,12 +21,14 @@ use crate::edge::{
 use crate::error::{DrillError, Result};
 use crate::relays::cf_proxy::CfProxyRelay;
 use crate::relays::cf_r2::CfR2Relay;
-use crate::relays::colab_rclone::{generate_colab_stage_bundle, ColabRcloneRelay};
+use crate::relays::colab_rclone::{stage_bundle_with_options, ColabRcloneRelay};
 use crate::relays::direct::DirectRelay;
 use crate::relays::openlist::OpenListRelay;
 use crate::relays::RelayKind;
-use crate::setup::{run_setup, SetupOptions};
-use crate::source::{build_upstream_headers, load_targets, SourceTarget, TargetKind};
+use crate::setup::{config_output_path, run_setup, SetupOptions};
+use crate::source::{
+    build_upstream_headers, load_target_batch, output_name_key, validate_sha256, SourceTarget, TargetKind,
+};
 
 const CONFIG_EXAMPLE_JSON: &str = include_str!("../../config.example.json");
 
@@ -221,6 +223,9 @@ pub enum Commands {
         openlist_prefix: Option<String>,
         #[arg(long, default_value = "./drill-stage-bundle")]
         out_dir: PathBuf,
+        /// 允许更新现有任务包文件，始终保留输入清单
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         allow_http: bool,
         #[arg(long)]
@@ -238,6 +243,15 @@ pub enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// 单文件预期字节数，与清单不一致时中止
+        #[arg(long)]
+        expected_size: Option<u64>,
+        /// 单文件预期 SHA-256，校验通过才交付
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        /// 下载前检查所有目标都有预期 SHA-256，缺一即停止
+        #[arg(long)]
+        require_sha256: bool,
         #[arg(long)]
         chunk_mib: Option<ChunkSizeSetting>,
         #[arg(long, value_enum, default_value_t = StorageChoice::Auto)]
@@ -275,8 +289,21 @@ pub enum Commands {
     },
     /// 校验本地文件大小与 SHA-256
     Verify {
+        #[arg(
+            long,
+            required_unless_present = "list_file",
+            conflicts_with = "list_file"
+        )]
+        file: Option<PathBuf>,
+        /// JSON 清单或保存的 pull JSON 报告
+        #[arg(long = "list")]
+        list_file: Option<PathBuf>,
+        /// 本地数据目录
         #[arg(long)]
-        file: PathBuf,
+        out_dir: Option<PathBuf>,
+        /// 缺少预期 SHA-256 的条目也判为失败
+        #[arg(long)]
+        require_sha256: bool,
         #[arg(long)]
         expected_size: Option<u64>,
         #[arg(long)]
@@ -372,7 +399,9 @@ fn resolve_target_arg(source: &SourceArgs) -> Result<Option<&str>> {
         ));
     }
     if source.target.is_some() && source.list_file.is_some() {
-        return Err(DrillError::Source("请二选一提供 --target 或 --list".to_string()));
+        return Err(DrillError::Source(
+            "请二选一提供 --target 或 --list".to_string(),
+        ));
     }
     Ok(source.target.as_deref().or(source.target_pos.as_deref()))
 }
@@ -395,7 +424,13 @@ fn resolve_cf_token(
             "CF Worker TRANSIT_TOKEN",
         );
     }
-    if let Some(env_tok) = read_secret(None, false, Some(&token_env), false, "CF Worker TRANSIT_TOKEN")? {
+    if let Some(env_tok) = read_secret(
+        None,
+        false,
+        Some(&token_env),
+        false,
+        "CF Worker TRANSIT_TOKEN",
+    )? {
         return Ok(Some(env_tok));
     }
     if let Some(cfg_file) = &rcfg.token_file {
@@ -651,13 +686,19 @@ async fn build_relay(
         }
         "colab-rclone" => {
             let remote = args.rclone_remote.clone().or(rcfg.rclone_remote);
-            Ok(RelayKind::ColabRclone(ColabRcloneRelay::new(remote.as_deref())?))
+            Ok(RelayKind::ColabRclone(ColabRcloneRelay::new(
+                remote.as_deref(),
+            )?))
         }
         other => Err(DrillError::Config(format!("不支持的中转模块: {other}"))),
     }
 }
 
-fn check_skip_existing(dest: &Path, target: &SourceTarget) -> Result<Option<Value>> {
+async fn check_skip_existing(
+    dest: &Path,
+    target: &SourceTarget,
+    relay: &RelayKind,
+) -> Result<Option<Value>> {
     let meta = match std::fs::symlink_metadata(dest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -676,36 +717,41 @@ fn check_skip_existing(dest: &Path, target: &SourceTarget) -> Result<Option<Valu
         )));
     }
     let actual_size = meta.len();
-    let mut verified = if let Some(exp) = target.expected_size {
+    if let Some(exp) = target.expected_size {
         if actual_size != exp {
             return Err(DrillError::Download(format!(
                 "已存在文件大小不符，拒绝跳过: {}（期望 {exp}，实际 {actual_size}）",
                 dest.display()
             )));
         }
-        "size"
-    } else {
-        if actual_size == 0 {
-            return Err(DrillError::Download(format!(
-                "已存在文件为空（0 字节），拒绝跳过: {}",
-                dest.display()
-            )));
-        }
-        "exists"
-    };
+    }
 
     let mut actual_sha: Option<String> = None;
-    if let Some(exp_sha) = &target.expected_sha256 {
-        let sha = sha256_file(dest)?;
-        if sha.to_ascii_lowercase() != exp_sha.to_ascii_lowercase() {
+    let verified = if let Some(exp_sha) = &target.expected_sha256 {
+        let path = dest.to_path_buf();
+        let sha = tokio::task::spawn_blocking(move || sha256_file(&path))
+            .await
+            .map_err(|e| DrillError::Download(format!("校验线程异常: {e}")))??;
+        if !sha.eq_ignore_ascii_case(exp_sha) {
             return Err(DrillError::Download(format!(
                 "已存在文件 SHA-256 校验失败，拒绝跳过: {}（期望 {exp_sha}，实际 {sha}）",
                 dest.display()
             )));
         }
         actual_sha = Some(sha);
-        verified = "sha256";
-    }
+        "sha256"
+    } else if target.expected_size.is_some() {
+        "size"
+    } else {
+        let remote_size = relay.probe(target).await?.size;
+        if remote_size != Some(actual_size) {
+            return Err(DrillError::Download(format!(
+                "无法确认已有文件与源大小一致，拒绝跳过: {}（源 {remote_size:?}，实际 {actual_size}）",
+                dest.display()
+            )));
+        }
+        "remote-size"
+    };
 
     Ok(Some(json!({
         "output": dest.display().to_string(),
@@ -760,28 +806,99 @@ fn utc_now_iso() -> String {
     format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+fn failure_path(
+    dir: &Path,
+    requested: Option<&Path>,
+    planned: &HashSet<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(p) = requested {
+        let path = std::env::current_dir()?.join(expand_tilde(p));
+        let normalized = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .join(output_name_key(&name.to_string_lossy())),
+            _ => return Err(DrillError::Config("--failed-manifest 路径无效".to_string())),
+        };
+        if std::fs::symlink_metadata(&path).is_ok() || planned.contains(&normalized) {
+            return Err(DrillError::Config(
+                "--failed-manifest 与现有文件或下载目标冲突，请使用新路径".to_string(),
+            ));
+        }
+        return Ok(path);
+    }
+    let mut path = dir.join("failed_manifest.json");
+    let mut serial = 0u64;
+    while planned.contains(&path) || std::fs::symlink_metadata(&path).is_ok() {
+        serial += 1;
+        path = dir.join(format!("failed_manifest.{serial}.json"));
+    }
+    Ok(path)
+}
+
 fn save_json_value_atomic(path: &Path, val: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = PendingFile::new(path, "failures")?;
     let text = serde_json::to_string_pretty(val)
         .map_err(|e| DrillError::Download(format!("JSON 序列化失败: {e}")))?;
-    std::fs::write(&tmp, text)?;
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    std::fs::write(&tmp.0, text)?;
+    publish_file(&tmp.0, path)
 }
 
 enum BatchOutcome {
     Completed(usize, Value),
     Skipped(usize, Value),
     Failed(usize, Value, Value),
+}
+
+async fn next_outcome(tasks: &mut JoinSet<Result<BatchOutcome>>) -> Result<BatchOutcome> {
+    let result = tasks
+        .join_next()
+        .await
+        .expect("non-empty batch")
+        .map_err(|e| DrillError::Download(format!("批处理任务异常终止: {e}")))
+        .and_then(|r| r);
+    if result.is_err() {
+        // Do not drop in-flight files in the middle of a checkpoint write or R2 cleanup.
+        while tasks.join_next().await.is_some() {}
+    }
+    result
+}
+
+// The executable has one command per process. Library callers of run() do not install signal handlers.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn check_interrupt() -> Result<()> {
+    if interrupted() {
+        return Err(DrillError::Download("已中断，保留断点".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn run_interruptible(cli: Cli) -> Result<i32> {
+    let pulling = matches!(&cli.command, Commands::Pull { .. });
+    let command = run(cli);
+    tokio::pin!(command);
+    tokio::select! {
+        result = &mut command => return result,
+        signal = tokio::signal::ctrl_c() => signal?,
+    }
+    if pulling {
+        INTERRUPTED.store(true, std::sync::atomic::Ordering::Release);
+        eprintln!("收到中断，等待在途分块写入和清理。再次按 Ctrl+C 将立即退出。");
+        tokio::select! {
+            _ = &mut command => {}
+            _ = tokio::signal::ctrl_c() => std::process::exit(130),
+        }
+        eprintln!("已中断，已完成分块保留在 .drill-parts，可重跑续传");
+    }
+    Ok(130)
 }
 
 pub async fn run(cli: Cli) -> Result<i32> {
@@ -863,7 +980,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 &source.upstream_header,
             )?;
             let target_arg = resolve_target_arg(&source)?;
-            let targets = load_targets(
+            let (targets, incomplete) = load_target_batch(
                 target_arg,
                 source.list_file.as_deref(),
                 http.allow_http,
@@ -873,21 +990,23 @@ pub async fn run(cli: Cli) -> Result<i32> {
             for item in &targets {
                 results.push(relay.probe(item).await?);
             }
-            if results.len() == 1 {
-                println!("{}", serde_json::to_string_pretty(&results[0]).unwrap());
+            let mut report = if results.len() == 1 {
+                json!(results[0])
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "items": results })).unwrap()
-                );
+                json!({ "items": results })
+            };
+            if incomplete > 0 {
+                report["incomplete_count"] = json!(incomplete);
             }
-            Ok(0)
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if incomplete > 0 { 1 } else { 0 })
         }
         Commands::Stage {
             config,
             rclone_remote,
             openlist_prefix,
             out_dir,
+            force,
             allow_http,
             target,
             list_file,
@@ -902,12 +1021,20 @@ pub async fn run(cli: Cli) -> Result<i32> {
             })?;
             let prefix = openlist_prefix.or(rcfg.openlist_prefix);
             let empty = std::collections::HashMap::new();
-            let targets = load_targets(target.as_deref(), list_file.as_deref(), allow_http, &empty)?;
-            let summary = generate_colab_stage_bundle(
+            let (targets, incomplete) =
+                load_target_batch(target.as_deref(), list_file.as_deref(), allow_http, &empty)?;
+            if incomplete > 0 {
+                return Err(DrillError::Source(format!(
+                    "清单仍有 {incomplete} 项未完成，请使用原始完整计划生成转存包"
+                )));
+            }
+            let summary = stage_bundle_with_options(
                 &targets,
                 &out_dir,
                 &remote,
                 prefix.as_deref(),
+                force,
+                list_file.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
             Ok(0)
@@ -917,6 +1044,9 @@ pub async fn run(cli: Cli) -> Result<i32> {
             source,
             output,
             out_dir,
+            expected_size,
+            expected_sha256,
+            require_sha256,
             chunk_mib,
             storage_mode,
             concurrency,
@@ -929,6 +1059,70 @@ pub async fn run(cli: Cli) -> Result<i32> {
             if !(1..=8).contains(&file_concurrency) {
                 return Err(DrillError::Config(
                     "--file-concurrency 必须在 1..8 之间".to_string(),
+                ));
+            }
+            let headers = build_upstream_headers(
+                source.upstream_bearer_file.as_deref(),
+                source.upstream_bearer_env.as_deref(),
+                source.upstream_cookie_file.as_deref(),
+                &source.upstream_header,
+            )?;
+            let (mut targets, incomplete) = load_target_batch(
+                resolve_target_arg(&source)?,
+                source.list_file.as_deref(),
+                http.allow_http,
+                &headers,
+            )?;
+            if incomplete > 0 {
+                if !continue_on_error {
+                    return Err(DrillError::Source(format!(
+                        "上游转存仍有 {incomplete} 项未完成，如需仅拉取可用项，请传 --continue-on-error"
+                    )));
+                }
+                eprintln!("上游转存仍有 {incomplete} 项未完成，仅拉取已确认项");
+            }
+            let finish = |mut report: Value| {
+                check_interrupt()?;
+                if incomplete > 0 {
+                    report["incomplete_count"] = json!(incomplete);
+                }
+                let failed = report["failed"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty());
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                Ok(i32::from(incomplete > 0 || failed))
+            };
+            if output.is_some() && (targets.len() != 1 || out_dir.is_some()) {
+                return Err(DrillError::Config(
+                    "--output 仅适用于单个目标，且不能与 --out-dir 同用".to_string(),
+                ));
+            }
+            if expected_size.is_some() || expected_sha256.is_some() {
+                if targets.len() != 1 {
+                    return Err(DrillError::Config(
+                        "--expected-size 和 --expected-sha256 仅适用于单个目标，批量请在清单中逐项填写".to_string(),
+                    ));
+                }
+                let item = &mut targets[0];
+                if let Some(size) = expected_size {
+                    if item.expected_size.is_some_and(|s| s != size) {
+                        return Err(DrillError::Config("--expected-size 与清单冲突".to_string()));
+                    }
+                    item.expected_size = Some(size);
+                }
+                if let Some(value) = expected_sha256 {
+                    let digest = validate_sha256(&value)?;
+                    if item.expected_sha256.as_ref().is_some_and(|h| h != &digest) {
+                        return Err(DrillError::Config(
+                            "--expected-sha256 与清单冲突".to_string(),
+                        ));
+                    }
+                    item.expected_sha256 = Some(digest);
+                }
+            }
+            if require_sha256 && targets.iter().any(|t| t.expected_sha256.is_none()) {
+                return Err(DrillError::Config(
+                    "--require-sha256 要求每个目标都有预期 SHA-256，尚未开始下载".to_string(),
                 ));
             }
             let cfg = load_effective_config(http.config.as_deref())?;
@@ -951,27 +1145,23 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 )
                 .await?,
             );
-            let chunk_mib = chunk_mib.or(cfg.chunk_mib).and_then(ChunkSizeSetting::as_option);
-            let concurrency = concurrency.or(cfg.concurrency).unwrap_or(DEFAULT_CONCURRENCY);
+            let chunk_mib = chunk_mib
+                .or(cfg.chunk_mib)
+                .and_then(ChunkSizeSetting::as_option);
+            let concurrency = concurrency
+                .or(cfg.concurrency)
+                .unwrap_or(DEFAULT_CONCURRENCY);
             if !(1..=16).contains(&concurrency) {
-                return Err(DrillError::Config("concurrency 必须在 1..16 之间".to_string()));
+                return Err(DrillError::Config(
+                    "concurrency 必须在 1..16 之间".to_string(),
+                ));
             }
             let retries = retries.or(cfg.retries).unwrap_or(DEFAULT_RETRIES);
+            if retries > 5 {
+                return Err(DrillError::Config("--retries 必须在 0..5 之间".to_string()));
+            }
+            let file_concurrency = file_concurrency.min(concurrency);
             let storage_str = storage_mode.as_str().to_string();
-
-            let headers = build_upstream_headers(
-                source.upstream_bearer_file.as_deref(),
-                source.upstream_bearer_env.as_deref(),
-                source.upstream_cookie_file.as_deref(),
-                &source.upstream_header,
-            )?;
-            let target_arg = resolve_target_arg(&source)?;
-            let targets = load_targets(
-                target_arg,
-                source.list_file.as_deref(),
-                http.allow_http,
-                &headers,
-            )?;
 
             if targets.len() == 1 && out_dir.is_none() {
                 let single_out = match output {
@@ -992,9 +1182,10 @@ pub async fn run(cli: Cli) -> Result<i32> {
                     }
                 };
                 if skip_existing {
-                    if let Some(skip_rep) = check_skip_existing(&single_out, &targets[0])? {
-                        println!("{}", serde_json::to_string_pretty(&skip_rep).unwrap());
-                        return Ok(0);
+                    if let Some(skip_rep) =
+                        check_skip_existing(&single_out, &targets[0], &relay).await?
+                    {
+                        return finish(skip_rep);
                     }
                 }
                 let report = relay
@@ -1009,13 +1200,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
                         "",
                     )
                     .await?;
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                return Ok(0);
+                return finish(json!(report));
             }
 
-            let out_dir = out_dir.ok_or_else(|| {
-                DrillError::Config("批量清单下载请提供 --out-dir".to_string())
-            })?;
+            let out_dir = out_dir
+                .ok_or_else(|| DrillError::Config("批量清单下载请提供 --out-dir".to_string()))?;
             let expanded_dir = {
                 let e = expand_tilde(&out_dir);
                 if e.is_absolute() {
@@ -1025,8 +1214,10 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 }
             };
             std::fs::create_dir_all(&expanded_dir)?;
+            let expanded_dir = expanded_dir.canonicalize()?;
 
-            let mut planned: Vec<(usize, SourceTarget, PathBuf)> = Vec::with_capacity(targets.len());
+            let mut planned: Vec<(usize, SourceTarget, PathBuf)> =
+                Vec::with_capacity(targets.len());
             let mut seen_dests: HashSet<PathBuf> = HashSet::new();
             for (idx, item) in targets.into_iter().enumerate() {
                 let name = item
@@ -1034,7 +1225,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                     .clone()
                     .unwrap_or_else(|| format!("item_{:04}.bin", idx + 1));
                 let dest = expanded_dir.join(&name);
-                if !seen_dests.insert(dest.clone()) {
+                if !seen_dests.insert(expanded_dir.join(output_name_key(&name))) {
                     return Err(DrillError::Source(format!(
                         "批量清单存在重复输出文件名: {name}"
                     )));
@@ -1042,6 +1233,15 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 planned.push((idx, item, dest));
             }
 
+            let failure_output = if continue_on_error {
+                Some(failure_path(
+                    &expanded_dir,
+                    failed_manifest.as_deref(),
+                    &seen_dests,
+                )?)
+            } else {
+                None
+            };
             let global_sem = if file_concurrency > 1 {
                 Some(Arc::new(Semaphore::new(concurrency)))
             } else {
@@ -1053,13 +1253,13 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 concurrency
             };
             let multi_prefix = file_concurrency > 1;
-            let file_sem = Arc::new(Semaphore::new(file_concurrency));
 
             let mut outcomes: Vec<BatchOutcome> = Vec::with_capacity(planned.len());
             if file_concurrency == 1 {
                 for (idx, item, dest) in planned {
+                    check_interrupt()?;
                     if skip_existing {
-                        match check_skip_existing(&dest, &item) {
+                        match check_skip_existing(&dest, &item, &relay).await {
                             Ok(Some(skip_rep)) => {
                                 outcomes.push(BatchOutcome::Skipped(idx, skip_rep));
                                 continue;
@@ -1116,17 +1316,19 @@ pub async fn run(cli: Cli) -> Result<i32> {
             } else {
                 let mut set: JoinSet<Result<BatchOutcome>> = JoinSet::new();
                 for (idx, item, dest) in planned {
+                    if set.len() == file_concurrency {
+                        outcomes.push(next_outcome(&mut set).await?);
+                    }
+                    if interrupted() {
+                        break;
+                    }
                     let relay = relay.clone();
                     let global_sem = global_sem.clone();
-                    let file_sem = file_sem.clone();
                     let storage_str = storage_str.clone();
                     set.spawn(async move {
-                        let _permit = file_sem
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| DrillError::Download("批处理调度已取消".to_string()))?;
+                        check_interrupt()?;
                         if skip_existing {
-                            match check_skip_existing(&dest, &item) {
+                            match check_skip_existing(&dest, &item, &relay).await {
                                 Ok(Some(skip_rep)) => {
                                     return Ok(BatchOutcome::Skipped(idx, skip_rep));
                                 }
@@ -1149,9 +1351,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                         let prefix = if multi_prefix {
                             format!(
                                 "[{}] ",
-                                dest.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file")
+                                dest.file_name().and_then(|s| s.to_str()).unwrap_or("file")
                             )
                         } else {
                             String::new()
@@ -1189,21 +1389,12 @@ pub async fn run(cli: Cli) -> Result<i32> {
                         }
                     });
                 }
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(Ok(outcome)) => outcomes.push(outcome),
-                        Ok(Err(e)) => {
-                            set.abort_all();
-                            return Err(e);
-                        }
-                        Err(join_err) => {
-                            set.abort_all();
-                            return Err(DrillError::Download(format!("批处理任务异常终止: {join_err}")));
-                        }
-                    }
+                while !set.is_empty() {
+                    outcomes.push(next_outcome(&mut set).await?);
                 }
             }
 
+            check_interrupt()?;
             outcomes.sort_by_key(|o| match o {
                 BatchOutcome::Completed(i, _)
                 | BatchOutcome::Skipped(i, _)
@@ -1231,17 +1422,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 "failed": failures,
             });
             if !failures.is_empty() {
-                let fm_path = match failed_manifest {
-                    Some(p) => {
-                        let e = expand_tilde(&p);
-                        if e.is_absolute() {
-                            e
-                        } else {
-                            std::env::current_dir()?.join(e)
-                        }
-                    }
-                    None => expanded_dir.join("failed_manifest.json"),
-                };
+                let fm_path = failure_output.expect("continued after error");
                 save_json_value_atomic(
                     &fm_path,
                     &json!({
@@ -1252,15 +1433,15 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 )?;
                 summary["failed_manifest"] = json!(fm_path.display().to_string());
             }
-            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-            Ok(if failures.is_empty() { 0 } else { 1 })
+            finish(summary)
         }
         Commands::Inspect { mut http, path } => {
             let cfg = load_effective_config(http.config.as_deref())?;
             http.relay = Some(RelayChoice::OpenList);
             let (http_follow, http_no_redir) =
                 make_http_clients(&http, &cfg, "openlist", None).await?;
-            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
+            let relay =
+                build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
             let RelayKind::OpenList(ol) = relay else {
                 unreachable!();
             };
@@ -1278,7 +1459,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
             http.relay = Some(RelayChoice::OpenList);
             let (http_follow, http_no_redir) =
                 make_http_clients(&http, &cfg, "openlist", None).await?;
-            let relay = build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
+            let relay =
+                build_relay(&http, &cfg, "openlist", http_follow, http_no_redir, None).await?;
             let RelayKind::OpenList(ol) = relay else {
                 unreachable!();
             };
@@ -1288,13 +1470,39 @@ pub async fn run(cli: Cli) -> Result<i32> {
         }
         Commands::Verify {
             file,
+            list_file,
+            out_dir,
+            require_sha256,
             expected_size,
             expected_sha256,
         } => {
-            let resolved = expand_tilde(&file);
-            if !resolved.is_file() {
+            if let Some(path) = list_file {
+                if out_dir.is_none() || expected_size.is_some() || expected_sha256.is_some() {
+                    return Err(DrillError::Config(
+                        "verify --list 需要 --out-dir，预期大小和摘要请在清单中逐项填写"
+                            .to_string(),
+                    ));
+                }
+                let report =
+                    crate::verify::verify_manifest(&path, &out_dir.unwrap(), require_sha256)?;
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                return Ok(if report["ok"] == true { 0 } else { 1 });
+            }
+            if out_dir.is_some() || require_sha256 {
+                return Err(DrillError::Config(
+                    "--out-dir 和 --require-sha256 仅适用于 verify --list".to_string(),
+                ));
+            }
+            let expected_sha256 = expected_sha256
+                .as_deref()
+                .map(validate_sha256)
+                .transpose()?;
+            let file =
+                file.ok_or_else(|| DrillError::Config("请提供 --file 或 --list".to_string()))?;
+            let resolved = std::env::current_dir()?.join(expand_tilde(&file));
+            if !std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_file()) {
                 return Err(DrillError::Download(format!(
-                    "待校验文件不存在: {}",
+                    "待校验路径不是普通文件: {}",
                     resolved.display()
                 )));
             }
@@ -1307,7 +1515,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 }
             }
             if let Some(h) = &expected_sha256 {
-                if actual_sha.to_ascii_lowercase() != h.to_ascii_lowercase() {
+                if !actual_sha.eq_ignore_ascii_case(h) {
                     ok = false;
                 }
             }
@@ -1325,17 +1533,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
         }
         Commands::InitConfig { output, force } => {
             let dest = output.unwrap_or_else(default_config_path);
-            let expanded = expand_tilde(&dest);
-            if expanded.exists() && !force {
-                return Err(DrillError::Config(format!(
-                    "配置文件已存在，拒绝覆盖: {}（可用 --force 覆盖）",
-                    expanded.display()
-                )));
-            }
-            if let Some(parent) = expanded.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&expanded, CONFIG_EXAMPLE_JSON)?;
+            let expanded = config_output_path(&dest, force, &[])?;
+            crate::manifest::write_private_text(&expanded, CONFIG_EXAMPLE_JSON, force)?;
             println!("已生成配置文件模板: {}", expanded.display());
             Ok(0)
         }
@@ -1375,10 +1574,22 @@ pub async fn run(cli: Cli) -> Result<i32> {
                     "CF Worker TRANSIT_TOKEN",
                 )?
             } else {
-                match read_secret(None, false, Some(&token_env), false, "CF Worker TRANSIT_TOKEN")? {
+                match read_secret(
+                    None,
+                    false,
+                    Some(&token_env),
+                    false,
+                    "CF Worker TRANSIT_TOKEN",
+                )? {
                     Some(t) => Some(t),
                     None => match &rcfg.token_file {
-                        Some(tf) => read_secret(Some(Path::new(tf)), false, None, false, "CF Worker TRANSIT_TOKEN")?,
+                        Some(tf) => read_secret(
+                            Some(Path::new(tf)),
+                            false,
+                            None,
+                            false,
+                            "CF Worker TRANSIT_TOKEN",
+                        )?,
                         None => None,
                     },
                 }
@@ -1396,7 +1607,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 timeout,
                 ca_file.as_deref(),
                 allow_http,
-                if use_speed { Some(speed_path.as_str()) } else { None },
+                if use_speed {
+                    Some(speed_path.as_str())
+                } else {
+                    None
+                },
                 if use_speed { Some(&speed_hdrs) } else { None },
                 if use_speed { speed_bytes } else { 0 },
                 if use_speed { speed_top } else { 0 },
@@ -1467,10 +1682,22 @@ pub async fn run(cli: Cli) -> Result<i32> {
                     "CF Worker TRANSIT_TOKEN",
                 )?
             } else {
-                match read_secret(None, false, Some(&token_env), false, "CF Worker TRANSIT_TOKEN")? {
+                match read_secret(
+                    None,
+                    false,
+                    Some(&token_env),
+                    false,
+                    "CF Worker TRANSIT_TOKEN",
+                )? {
                     Some(t) => Some(t),
                     None => match &cfg_tok_file {
-                        Some(tf) => read_secret(Some(Path::new(tf)), false, None, false, "CF Worker TRANSIT_TOKEN")?,
+                        Some(tf) => read_secret(
+                            Some(Path::new(tf)),
+                            false,
+                            None,
+                            false,
+                            "CF Worker TRANSIT_TOKEN",
+                        )?,
                         None => None,
                     },
                 }

@@ -8,11 +8,12 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::client::{
-    fetch_http_range_to_offset, resolve_chunk_mib, run_chunked_download_with_options,
-    ChunkedDownloadOptions, DirectPartFetchFn, DownloadReport, EdgeIpGetter, EdgeIpRotator,
-    HttpClient, RecheckFn,
+    fetch_http_range_to_offset, probe_http_source, resolve_chunk_mib,
+    run_chunked_download_with_options, ChunkedDownloadOptions, DirectPartFetchFn, DownloadReport,
+    EdgeIpGetter, EdgeIpRotator, HttpClient, RecheckFn,
 };
 use crate::error::{DrillError, Result};
+use crate::relays::direct::download_single_stream_retry;
 use crate::relays::ProbeInfo;
 use crate::source::{validate_base_origin, SourceTarget, TargetKind};
 
@@ -39,7 +40,8 @@ impl OpenListRelay {
         allow_http: bool,
     ) -> Result<Self> {
         let base = validate_base_origin(base_url, allow_http, "openlist-base-url")?;
-        let parsed = Url::parse(&base).map_err(|_| DrillError::Download("无效 OpenList 域名".to_string()))?;
+        let parsed = Url::parse(&base)
+            .map_err(|_| DrillError::Download("无效 OpenList 域名".to_string()))?;
         let origin = (
             parsed.scheme().to_string(),
             format!(
@@ -59,11 +61,15 @@ impl OpenListRelay {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| DrillError::Download("OpenList 登录未返回有效 token".to_string()))?;
             if t_val.is_empty() || t_val.contains('\n') || t_val.contains('\r') {
-                return Err(DrillError::Download("OpenList 登录未返回有效 token".to_string()));
+                return Err(DrillError::Download(
+                    "OpenList 登录未返回有效 token".to_string(),
+                ));
             }
             t_val.to_string()
         } else {
-            return Err(DrillError::Download("openlist 模块需要密码或 API token".to_string()));
+            return Err(DrillError::Download(
+                "openlist 模块需要密码或 API token".to_string(),
+            ));
         };
 
         Ok(Self {
@@ -100,7 +106,9 @@ impl OpenListRelay {
             )
             .await
             .map_err(|e| match e {
-                DrillError::Retryable(m) => DrillError::Download(format!("OpenList {route} 失败：{m}")),
+                DrillError::Retryable(m) => {
+                    DrillError::Download(format!("OpenList {route} 失败：{m}"))
+                }
                 other => other,
             })?;
         if resp.status != 200 {
@@ -117,7 +125,10 @@ impl OpenListRelay {
         if parsed.get("code").and_then(|v| v.as_i64()) != Some(200) {
             return Err(DrillError::Download(format!(
                 "OpenList {route} 返回异常 code={}",
-                parsed.get("code").unwrap_or(&Value::Null)
+                parsed
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "invalid".to_string(), |code| code.to_string())
             )));
         }
         let data = parsed
@@ -140,13 +151,16 @@ impl OpenListRelay {
         let is_dir = data.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(true);
         let size = data.get("size").and_then(|v| v.as_u64());
         let modified = data.get("modified").and_then(|v| v.as_str()).unwrap_or("");
-        if is_dir || size.is_none() || modified.is_empty() {
+        if is_dir || size.is_none() || modified.trim().is_empty() {
             return Err(DrillError::Download(
                 "OpenList 路径必须是有效文件（不能是目录）".to_string(),
             ));
         }
         let size_val = size.unwrap();
         let raw_url = data.get("raw_url").and_then(|v| v.as_str()).unwrap_or("");
+        if raw_url.contains('\\') || raw_url.chars().any(|c| c.is_ascii_control()) {
+            return Err(DrillError::Download("OpenList raw_url 无效".into()));
+        }
         let base_parsed = Url::parse(&format!("{}/", self.base))
             .map_err(|_| DrillError::Download("OpenList base URL 无效".to_string()))?;
         let joined = base_parsed
@@ -160,8 +174,7 @@ impl OpenListRelay {
         let has_sign = joined
             .query_pairs()
             .any(|(k, v)| k == "sign" && !v.is_empty());
-        let valid_prefix =
-            joined.path().starts_with("/api/p/") || joined.path().starts_with("/p/");
+        let valid_prefix = joined.path().starts_with("/api/p/") || joined.path().starts_with("/p/");
         if (joined.scheme().to_string(), joined_netloc) != self.origin
             || !valid_prefix
             || !has_sign
@@ -250,12 +263,18 @@ impl OpenListRelay {
                 "openlist 模块需要以 '/' 开头的 OpenList 挂载路径".to_string(),
             ));
         }
-        let (_, _, size) = self.resolve_source(&target.source).await?;
+        let (_, signed_url, size) = self.resolve_source(&target.source).await?;
+        let (actual, ranged, _) = probe_http_source(&self.http_data, &signed_url, None, 0).await?;
+        if actual != size {
+            return Err(DrillError::Download(
+                "OpenList 元数据与签名链接的大小不一致".into(),
+            ));
+        }
         Ok(ProbeInfo {
             relay: "openlist".to_string(),
             target: target.source.clone(),
             size: Some(size),
-            ranged: true,
+            ranged,
             note: "signed same-origin /api/p/ or /p/ link".to_string(),
         })
     }
@@ -268,8 +287,17 @@ impl OpenListRelay {
         concurrency: usize,
         retries: usize,
     ) -> Result<DownloadReport> {
-        self.pull_with_options(target, output, chunk_mib, concurrency, retries, "auto", None, "")
-            .await
+        self.pull_with_options(
+            target,
+            output,
+            chunk_mib,
+            concurrency,
+            retries,
+            "auto",
+            None,
+            "",
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -289,7 +317,7 @@ impl OpenListRelay {
                 "openlist 模块需要以 '/' 开头的 OpenList 挂载路径".to_string(),
             ));
         }
-        let (identity, signed_url, size) = self.resolve_source(&target.source).await?;
+        let (mut identity, signed_url, size) = self.resolve_source(&target.source).await?;
         if let Some(exp) = target.expected_size {
             if exp != size {
                 return Err(DrillError::Download(format!(
@@ -297,12 +325,61 @@ impl OpenListRelay {
                 )));
             }
         }
+        let (actual, ranged, validator) =
+            probe_http_source(&self.http_data, &signed_url, None, retries).await?;
+        if actual != size {
+            return Err(DrillError::Download(
+                "OpenList 元数据与签名链接的大小不一致".into(),
+            ));
+        }
+        let metadata = identity.clone();
+        let relay_clone = self.clone();
+        let src_path = target.source.clone();
+        let recheck: RecheckFn = Box::new(move || {
+            Box::pin(async move {
+                let (after, _, _) = relay_clone.resolve_source(&src_path).await?;
+                if after != metadata {
+                    return Err(DrillError::Download(
+                        "OpenList 下载前后源元数据发生变化，拒绝交付".into(),
+                    ));
+                }
+                Ok(None)
+            })
+        });
+        // Keep the expiring signed URL out of the checkpoint.
+        let mut headers = HashMap::new();
+        if let Some(v) = &validator {
+            v.pin(&mut headers);
+            identity["http_validator"] = json!(v);
+        }
+        let http = self.http_data.for_source(validator);
+        if !ranged {
+            let _slot = match shared_semaphore {
+                Some(sem) => Some(
+                    sem.acquire_owned()
+                        .await
+                        .map_err(|_| DrillError::Download("并发调度已取消".into()))?,
+                ),
+                None => None,
+            };
+            return download_single_stream_retry(
+                &http,
+                &signed_url,
+                output,
+                Some(size),
+                target.expected_sha256.as_deref(),
+                Some(&headers),
+                retries,
+                Some(recheck),
+            )
+            .await;
+        }
         let (eff_chunk_mib, chunk_mode) = resolve_chunk_mib(output, size, concurrency, chunk_mib);
-        let http = self.http_data.clone();
         let fetch_direct: DirectPartFetchFn = Arc::new(
             move |_idx, start, end, count, data_path, offset, written_out, on_bytes| {
                 let http = http.clone();
                 let signed_url = signed_url.clone();
+                let headers = headers.clone();
                 Box::pin(async move {
                     fetch_http_range_to_offset(
                         &http,
@@ -313,7 +390,7 @@ impl OpenListRelay {
                         size,
                         &data_path,
                         offset,
-                        None,
+                        Some(&headers),
                         Some(written_out.as_ref()),
                         Some(on_bytes.as_ref()),
                     )
@@ -321,15 +398,6 @@ impl OpenListRelay {
                 })
             },
         );
-
-        let relay_clone = self.clone();
-        let src_path = target.source.clone();
-        let recheck: RecheckFn = Box::new(move || {
-            Box::pin(async move {
-                let (after, _, _) = relay_clone.resolve_source(&src_path).await?;
-                Ok(Some(after))
-            })
-        });
 
         let http_ip = self.http_data.clone();
         let get_edge_ip: EdgeIpGetter = Arc::new(move || http_ip.current_edge_ip());

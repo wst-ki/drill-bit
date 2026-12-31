@@ -1,6 +1,7 @@
 """Client engine: curl 8.4+ (preferred) with stdlib HTTP fallback, direct offset writes, intra-chunk resume, edge failover, locking, checkpoints, TTY progress, and SHA-256."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -15,12 +16,12 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
-from urllib.parse import urljoin, urlsplit
+from typing import Callable, Iterable, Iterator, Optional, TypeVar
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 if os.name == "nt":
     import msvcrt  # type: ignore[import-not-found]
@@ -52,6 +53,16 @@ def _normalize_ip(ip_str: str) -> str:
     return f"[{addr}]" if addr.version == 6 else str(addr)
 
 
+def _wire_url(url: str) -> str:
+    """Encode raw non-ASCII path/query bytes without re-encoding existing signed escapes."""
+    if url.isascii() and " " not in url:
+        return url
+    parts = urlsplit(url)
+    safe = "/:[]@!$&'()*+,;=%"
+    return urlunsplit((parts.scheme, parts.netloc, quote(parts.path, safe=safe),
+                       quote(parts.query, safe=safe + "?"), ""))
+
+
 def detect_curl_version() -> tuple[int, int, int] | None:
     """Return installed curl (major, minor, patch) or None if missing."""
     if not shutil.which("curl"):
@@ -72,6 +83,35 @@ class HttpResponse:
     headers: dict[str, str]
     data: bytes | None
     bytes_written: int = 0
+
+
+@dataclass(frozen=True)
+class HttpValidator:
+    """Validator for one representation, shared by every range of that file."""
+
+    header: str
+    value: str
+
+    @classmethod
+    def from_headers(cls, headers: dict[str, str]) -> HttpValidator | None:
+        etag = headers.get("etag", "")
+        # If-Match uses strong comparison. A weak ETag does not bind exact bytes.
+        if re.fullmatch(r'"[!#-~]*"', etag):
+            return cls("etag", etag)
+        modified = headers.get("last-modified", "")
+        if modified and modified.isascii() and modified.isprintable():
+            return cls("last-modified", modified)
+        return None
+
+    def pin(self, headers: dict[str, str]) -> dict[str, str]:
+        name = "If-Match" if self.header == "etag" else "If-Unmodified-Since"
+        result = {k: v for k, v in headers.items() if k.lower() != name.lower()}
+        result[name] = self.value
+        return result
+
+    def check(self, status: int, headers: dict[str, str]) -> None:
+        if status == 412 or (status in (200, 206) and headers.get(self.header) != self.value):
+            raise DownloadError(f"源文件版本已变化或缺少 {self.header}，拒绝混合不同版本")
 
 
 def _parse_header_dump_with_status(header_file: Path) -> tuple[int, dict[str, str]]:
@@ -194,6 +234,7 @@ class HttpClient:
         max_bytes: int = 4 * 1024 * 1024,
         probe_mode: bool = False,
         on_bytes: Callable[[int], None] | None = None,
+        validator: HttpValidator | None = None,
     ) -> HttpResponse:
         if max_bytes <= 0:
             raise DownloadError("响应大小上限必须大于零")
@@ -201,6 +242,7 @@ class HttpClient:
             raise DownloadError("指定 target_offset 时必须提供 target")
         if target_offset is not None and target_offset < 0:
             raise DownloadError("target_offset 不得为负数")
+        url = _wire_url(url)
         if self.backend == "curl":
             return self._request_curl(
                 url,
@@ -215,6 +257,7 @@ class HttpClient:
                 max_bytes=max_bytes,
                 probe_mode=probe_mode,
                 on_bytes=on_bytes,
+                validator=validator,
             )
         return self._request_stdlib(
             url,
@@ -229,6 +272,7 @@ class HttpClient:
             max_bytes=max_bytes,
             probe_mode=probe_mode,
             on_bytes=on_bytes,
+            validator=validator,
         )
 
     def _build_curl_config(
@@ -251,6 +295,7 @@ class HttpClient:
             f"max-filesize = {max_bytes}",
             "silent",
             "show-error",
+            "globoff",
         ]
         if self.follow_redirects:
             config += [
@@ -296,6 +341,7 @@ class HttpClient:
         max_bytes: int,
         probe_mode: bool = False,
         on_bytes: Callable[[int], None] | None = None,
+        validator: HttpValidator | None = None,
     ) -> HttpResponse:
         active_ip = self.current_edge_ip()
         config = self._build_curl_config(
@@ -328,6 +374,7 @@ class HttpClient:
                     expected_content_range=expected_content_range,
                     max_bytes=max_bytes,
                     on_bytes=on_bytes,
+                    validator=validator,
                 )
 
             body = Path(target) if target else Path(scratch) / "body"
@@ -349,8 +396,10 @@ class HttpClient:
                 return HttpResponse(rc=28, status=0, headers={}, data=None)
             status = int(proc.stdout) if proc.stdout.strip().isdigit() else 0
             parsed_headers = _parse_header_dump(header_file)
+            if validator:
+                validator.check(status, parsed_headers)
             rc = 0 if (probe_mode and status == 200 and proc.returncode == 63) else proc.returncode
-            written = body.stat().st_size if (target is not None and body.exists()) else 0
+            written = body.stat().st_size if body.exists() else 0
             data = body.read_bytes() if (target is None and body.exists() and not probe_mode) else None
             if not probe_mode and rc == 0 and expected_status is not None and status == expected_status:
                 cl_raw = parsed_headers.get("content-length")
@@ -371,6 +420,7 @@ class HttpClient:
         expected_content_range: str | None,
         max_bytes: int,
         on_bytes: Callable[[int], None] | None,
+        validator: HttpValidator | None,
     ) -> HttpResponse:
         config = list(config) + [
             "dump-header = " + _quoted(header_file),
@@ -398,6 +448,8 @@ class HttpClient:
                     break
                 if not headers_checked:
                     status, parsed_headers = _parse_header_dump_with_status(header_file)
+                    if validator:
+                        validator.check(status, parsed_headers)
                     if expected_status is not None and status != expected_status:
                         header_mismatch = True
                         proc.terminate()
@@ -427,7 +479,7 @@ class HttpClient:
                 proc.kill()
                 proc.wait(timeout=5)
                 rc = 28
-        except DownloadError:
+        except BaseException:
             try:
                 proc.kill()
                 proc.wait(timeout=5)
@@ -451,6 +503,8 @@ class HttpClient:
             status = final_status
         if final_headers:
             parsed_headers = final_headers
+        if validator:
+            validator.check(status, parsed_headers)
         if header_mismatch:
             return HttpResponse(rc=0, status=status, headers=parsed_headers, data=None, bytes_written=0)
         cl_raw = parsed_headers.get("content-length")
@@ -473,6 +527,7 @@ class HttpClient:
         max_bytes: int,
         probe_mode: bool = False,
         on_bytes: Callable[[int], None] | None = None,
+        validator: HttpValidator | None = None,
     ) -> HttpResponse:
         allowed_schemes = ("http", "https") if self.allow_http else ("https",)
         orig_parsed = urlsplit(url)
@@ -543,7 +598,7 @@ class HttpClient:
                     redirects_followed += 1
                     if redirects_followed > max_redirects:
                         raise DownloadError("重定向次数超过上限（10）")
-                    next_url = urljoin(current_url, resp_headers["location"])
+                    next_url = _wire_url(urljoin(current_url, resp_headers["location"]))
                     next_parsed = urlsplit(next_url)
                     if next_parsed.scheme not in allowed_schemes:
                         raise DownloadError("不支持的 URL 协议")
@@ -561,8 +616,10 @@ class HttpClient:
                     current_url = next_url
                     continue
 
-                if probe_mode and resp.status == 200:
-                    return HttpResponse(rc=0, status=200, headers=resp_headers, data=None)
+                if validator:
+                    validator.check(resp_status, resp_headers)
+                if (probe_mode and resp.status != 206) or (target is not None and resp.status >= 400):
+                    return HttpResponse(rc=0, status=resp.status, headers=resp_headers, data=None)
 
                 # Guard direct offset writes so unexpected status or Content-Range bodies never corrupt data.downloading.
                 if target_offset is not None:
@@ -587,8 +644,7 @@ class HttpClient:
                     buf = resp.read(256 * 1024)
                     if not buf:
                         return b""
-                    total += len(buf)
-                    if total > max_bytes:
+                    if total + len(buf) > max_bytes:
                         raise DownloadError(f"响应字节数超过上限 {max_bytes}")
                     if not probe_mode and self.low_speed_limit > 0 and self.low_speed_time > 0:
                         window_bytes += len(buf)
@@ -601,27 +657,25 @@ class HttpClient:
                     return buf
 
                 if target is not None:
-                    if target_offset is not None:
-                        with Path(target).open("r+b") as handle:
-                            handle.seek(target_offset)
+                    try:
+                        with Path(target).open("r+b" if target_offset is not None else "wb") as handle:
+                            if target_offset is not None:
+                                handle.seek(target_offset)
                             while True:
-                                buf = _read_bounded()
+                                try:
+                                    buf = _read_bounded()
+                                except (OSError, http.client.HTTPException):
+                                    # Close/flush must succeed before these bytes become resumable.
+                                    return HttpResponse(28, resp_status, resp_headers, None, total)
                                 if not buf:
                                     break
                                 handle.write(buf)
+                                total += len(buf)
                                 if on_bytes is not None:
                                     on_bytes(len(buf))
                             handle.flush()
-                    else:
-                        with Path(target).open("wb") as handle:
-                            while True:
-                                buf = _read_bounded()
-                                if not buf:
-                                    break
-                                handle.write(buf)
-                                if on_bytes is not None:
-                                    on_bytes(len(buf))
-                            handle.flush()
+                    except OSError as exc:
+                        raise DownloadError(f"本地文件写入失败，未保存本次进度: {exc}") from exc
                     rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
                     return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=None, bytes_written=total)
 
@@ -630,6 +684,7 @@ class HttpClient:
                     if not buf:
                         break
                     chunks.append(buf)
+                    total += len(buf)
                 rc = 18 if (not probe_mode and expected_len is not None and total < expected_len) else 0
                 return HttpResponse(rc=rc, status=resp_status, headers=resp_headers, data=b"".join(chunks), bytes_written=total)
             except DownloadError:
@@ -690,13 +745,68 @@ def sha256_file_range(path: Path, offset: int, count: int) -> str:
 
 
 def save_json_atomic(path: Path, state: dict) -> None:
-    """Atomically write checkpoint state, refusing symlinks."""
-    tmp = path.with_suffix(".tmp")
-    if tmp.is_symlink() or path.is_symlink():
+    """Replace only the checkpoint, leaving unrelated or interrupted writes untouched."""
+    if path.is_symlink():
         raise DownloadError("checkpoint 文件不得为软链接")
-    with tmp.open("w", encoding="utf-8") as stream:
-        json.dump(state, stream, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    fd, name = tempfile.mkstemp(prefix=".state-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _rename_exclusive(source: Path, dest: Path) -> bool:
+    """Use a native no-replace move where available, including on volumes without hard links."""
+    if os.name == "nt":
+        os.rename(source, dest)
+        return True
+    if sys.platform not in ("linux", "darwin"):
+        return False
+    try:
+        import ctypes
+    except ImportError:
+        return False
+    old, new = os.fsencode(source), os.fsencode(dest)
+    if b"\0" in old or b"\0" in new:
+        raise ValueError("路径不能包含 NUL")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux":
+        move = getattr(libc, "renameat2", None)
+        if move is None:
+            return False
+        # AT_FDCWD, RENAME_NOREPLACE
+        rc = move(-100, old, -100, new, 1)
+    else:
+        move = getattr(libc, "renamex_np", None)
+        if move is None:
+            return False
+        rc = move(old, new, 4)  # RENAME_EXCL
+    if rc == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return False
+    raise OSError(code, os.strerror(code), dest)
+
+
+def reject_checkpoint_for_fallback(dest: Path) -> None:
+    """A non-resumable transfer must not silently bypass a previously pinned checkpoint."""
+    folder = dest.parent / f".{dest.name}.drill-parts"
+    if folder.is_symlink() or folder.exists():
+        raise DownloadError("目标已有分块断点，本次传输无法接续。请恢复原分块方式或使用新输出路径")
+
+
+def publish_file(source: Path, dest: Path) -> None:
+    """Make a verified file visible atomically. Callers clean up any remaining temporary name."""
+    try:
+        if not _rename_exclusive(source, dest):
+            os.link(source, dest)
+    except FileExistsError:
+        raise DownloadError(f"目标已存在，拒绝覆盖: {dest}") from None
+    except OSError as exc:
+        raise DownloadError(f"无法安全交付文件（需要支持原子无覆盖操作的文件系统）: {exc}") from exc
 
 
 @contextmanager
@@ -788,11 +898,11 @@ def parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
     """Parse 'bytes START-END/TOTAL' header."""
     if not header_val:
         return None
-    match = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+)$", header_val.strip())
+    match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", header_val.strip())
     if not match:
         return None
     start, end, total = (int(x) for x in match.groups())
-    if end < start or total <= 0:
+    if end < start or end >= total or total >= 2**64:
         return None
     return start, end, total
 
@@ -804,16 +914,85 @@ def probe_http_range(
     headers: dict[str, str] | None = None,
 ) -> tuple[int, bool]:
     """Probe total byte size and HTTP 206 Range support using a 1-byte Range request."""
-    resp = http_client.request(url, headers=headers, byte_range="0-0", max_bytes=64 * 1024, probe_mode=True)
+    size, ranged, _ = probe_http_source(http_client, url, headers=headers)
+    return size, ranged
+
+
+class BatchSlots(threading.Semaphore):
+    """Share the connection budget and stop dispatch across all files of a single pull."""
+
+    def __init__(self, concurrency: int) -> None:
+        super().__init__(concurrency)
+        self.cancelled = threading.Event()
+
+
+def check_batch_cancelled(slots: threading.Semaphore | None) -> None:
+    if isinstance(slots, BatchSlots) and slots.cancelled.is_set():
+        raise DownloadError("批次已停止，保留已完成的分块")
+
+
+def get_with_retries(
+    http_client: HttpClient,
+    url: str,
+    *,
+    headers: dict[str, str] | None,
+    retries: int,
+    target: Path | None = None,
+    max_bytes: int = 64 * 1024,
+    validator: HttpValidator | None = None,
+    shared_semaphore: threading.Semaphore | None = None,
+) -> HttpResponse:
+    """Retry a read-only probe or a full GET. Never replay a mutating relay operation."""
+    if not 0 <= retries <= 5:
+        raise DownloadError("重试次数必须在 0..5 之间")
+    for attempt in range(retries + 1):
+        check_batch_cancelled(shared_semaphore)
+        edge = http_client.current_edge_ip()
+        if target is None:
+            resp = http_client.request(url, headers=headers, byte_range="0-0", max_bytes=max_bytes, probe_mode=True)
+        else:
+            resp = http_client.request(url, headers=headers, target=target, max_bytes=max_bytes, validator=validator)
+        if attempt == retries or not _retryable_failure(resp.rc, resp.status):
+            return resp
+        http_client.rotate_edge_ip(edge)
+        delay = min(2**attempt, 8)
+        after = resp.headers.get("retry-after", "")
+        if re.fullmatch(r"[0-9]{1,10}", after):
+            if int(after) > 30:
+                return resp
+            delay = max(delay, int(after))
+        _safe_print(f"HTTP {resp.status}，code {resp.rc}，{delay} 秒后重试（{attempt+1}/{retries}）", stream=sys.stderr)
+        if isinstance(shared_semaphore, BatchSlots):
+            shared_semaphore.cancelled.wait(delay)
+        else:
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def probe_http_source(
+    http_client: HttpClient,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    retries: int = 0,
+    shared_semaphore: threading.Semaphore | None = None,
+) -> tuple[int, bool, HttpValidator | None]:
+    """Keep the original probe's validator without issuing a second network request."""
+    resp = get_with_retries(http_client, url, headers=headers, retries=retries, shared_semaphore=shared_semaphore)
+    if resp.rc == 0 and resp.status == 416 and resp.headers.get("content-range") == "bytes */0":
+        # A zero-byte object has no satisfiable range. Still require a successful full GET.
+        return 0, False, None
     if resp.rc != 0 or resp.status not in (200, 206):
         raise DownloadError(f"源探测失败：HTTP {resp.status}，curl/net {resp.rc}")
+    validator = HttpValidator.from_headers(resp.headers)
     if resp.status == 206:
         parsed = parse_content_range(resp.headers.get("content-range"))
-        if parsed:
-            return parsed[2], True
+        if not parsed or parsed[:2] != (0, 0) or resp.bytes_written != 1:
+            raise DownloadError("源探测失败：HTTP 206 必须返回 bytes 0-0/总大小 和一个字节")
+        return parsed[2], True, validator
     cl = resp.headers.get("content-length")
-    if cl and cl.isdigit() and int(cl) > 0:
-        return int(cl), False
+    if cl and re.fullmatch(r"[0-9]{1,20}", cl) and int(cl) < 2**64:
+        return int(cl), False, validator
     raise DownloadError("源未返回总大小（Content-Range / Content-Length）")
 
 
@@ -829,7 +1008,7 @@ def _safe_print(msg: str, *, stream: object | None = None, end: str = "\n") -> N
 
 
 def _retryable_failure(rc: int, status: int) -> bool:
-    return status == 429 or status >= 500 or rc in RETRYABLE_CURL_CODES
+    return status in (408, 429) or status >= 500 or (status < 400 and rc in RETRYABLE_CURL_CODES)
 
 
 def _format_eta(seconds: float) -> str:
@@ -948,15 +1127,16 @@ class _RetryablePartError(Exception):
 
 
 PartFetcher = Callable[[int, int, int, int, Path], None]
-DirectPartFetcher = Callable[[int, int, int, int, Path, int, Callable[[int], None] | None], None]
-RecheckFn = Callable[[], dict | None]
+# Unlike annotations, assignments are evaluated immediately on Python 3.9.
+DirectPartFetcher = Callable[[int, int, int, int, Path, int, Optional[Callable[[int], None]]], None]
+RecheckFn = Callable[[], Optional[dict]]
 CleanupFn = Callable[[], None]
 
 
 def _preallocate_file(path: Path, total_size: int) -> None:
     if path.is_symlink():
         raise DownloadError("暂存数据文件不得为软链接")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "r+b") as fh:
         fh.truncate(total_size)
@@ -971,6 +1151,65 @@ def _copy_pending_to_offset(pending: Path, data_path: Path, offset: int, expecte
         for block in iter(lambda: src.read(1024 * 1024), b""):
             dst.write(block)
         dst.flush()
+
+
+_Input = TypeVar("_Input")
+_Result = TypeVar("_Result")
+
+
+def bounded_map(
+    fn: Callable[[_Input], _Result],
+    items: Iterable[_Input],
+    concurrency: int,
+    stop: threading.Event | None = None,
+) -> Iterator[_Result]:
+    """Keep only active calls in memory and drain them before releasing output locks."""
+    iterator = iter(items)
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        pending = set()
+        try:
+            while True:
+                while len(pending) < concurrency and not (stop and stop.is_set()):
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        break
+                    pending.add(pool.submit(fn, item))
+                if not pending:
+                    return
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield future.result()
+        except BaseException as exc:
+            if stop is not None:
+                stop.set()
+            if isinstance(exc, KeyboardInterrupt):
+                _safe_print("收到中断，等待在途分块写入和清理。", stream=sys.stderr)
+            for future in pending:
+                future.cancel()
+            raise
+
+
+def _validate_records(state: dict, starts: range, storage: str) -> None:
+    """Validate metadata before trusting offsets, updating progress or modifying files."""
+    if storage not in ("direct", "parts") or not isinstance(state.get("completed"), dict):
+        raise DownloadError("checkpoint 存储模式或 completed 记录无效")
+    for kind in ("completed", "partial"):
+        records = state.get(kind, {})
+        if not isinstance(records, dict) or (kind == "partial" and storage != "direct" and records):
+            raise DownloadError(f"checkpoint {kind} 记录无效")
+        for key, rec in records.items():
+            if not re.fullmatch(r"0|[1-9][0-9]{0,19}", key) or int(key) >= len(starts) or not isinstance(rec, dict):
+                raise DownloadError(f"checkpoint {kind} 分块索引或记录无效")
+            count = min(starts.step, starts.stop - starts[int(key)])
+            if kind == "completed":
+                digest = rec.get("sha256")
+                if (type(rec.get("bytes")) is not int or rec["bytes"] != count
+                        or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                    raise DownloadError(f"checkpoint 已完成分块 {key} 的长度或摘要无效")
+            elif (type(rec.get("written")) is not int or not 0 < rec["written"] < count
+                  or key in state["completed"]):
+                raise DownloadError(f"checkpoint 分块 {key} 的续传偏移无效")
 
 
 def run_chunked_download(
@@ -992,6 +1231,7 @@ def run_chunked_download(
     recheck_source: RecheckFn | None = None,
     expected_sha256: str | None = None,
     on_complete_cleanup: CleanupFn | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Concurrent chunked download with direct-offset writes (1x disk), intra-chunk resume, edge failover, and SHA-256 verification."""
     if total_size <= 0:
@@ -1011,10 +1251,7 @@ def run_chunked_download(
         raise DownloadError(f"目标父目录不存在: {dest.parent}")
 
     chunk_bytes = chunk_mib * 1024 * 1024
-    ranges = [
-        (start, min(start + chunk_bytes, total_size) - 1)
-        for start in range(0, total_size, chunk_bytes)
-    ]
+    starts = range(0, total_size, chunk_bytes)
 
     folder = dest.parent / f".{dest.name}.drill-parts"
     if folder.is_symlink():
@@ -1026,26 +1263,52 @@ def run_chunked_download(
             raise DownloadError("checkpoint 目录必须归当前用户所有且权限为 700")
 
     with _exclusive_lock(folder / "lock"):
+        if dest.exists() or dest.is_symlink():
+            raise DownloadError(f"目标已存在，拒绝覆盖: {dest}")
         manifest_path = folder / "state.json"
         if manifest_path.is_symlink():
             raise DownloadError("checkpoint state.json 不得为软链接")
         expected_meta = {"version": 1, "identity": identity, "size": total_size, "chunk_bytes": chunk_bytes}
         if manifest_path.exists():
-            state = json.loads(manifest_path.read_text(encoding="utf-8"))
+            try:
+                state = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise DownloadError("checkpoint state.json 解析失败，保留原文件") from exc
+            if not isinstance(state, dict):
+                raise DownloadError("checkpoint state.json 必须是 JSON 对象")
+            if not isinstance(state.get("requires_sha256", False), bool):
+                raise DownloadError("checkpoint requires_sha256 必须是布尔值")
+            if state.get("requires_sha256") and not expected_sha256:
+                raise DownloadError("该断点要求校验整文件 SHA-256，请提供 --expected-sha256 或原清单")
+            if "http_validator" in identity and state.get("identity") == {
+                k: v for k, v in identity.items() if k != "http_validator"
+            }:
+                if state.get("completed") or state.get("partial"):
+                    if not expected_sha256:
+                        raise DownloadError("旧断点未记录源版本，请提供 --expected-sha256 或使用新输出路径")
+                    # Keep an unpinned prefix untrusted until the entire file is verified.
+                    expected_meta["identity"] = state["identity"]
+                else:
+                    state["identity"] = identity
             if any(state.get(k) != v for k, v in expected_meta.items()):
                 raise DownloadError("源元数据或分块参数已变化，拒绝接管旧 checkpoint；请使用新输出路径")
-            existing_storage = state.get("storage") or "parts"
+            existing_storage = state.get("storage", "parts")
+            _validate_records(state, starts, existing_storage)
             if storage_mode != "auto" and existing_storage != storage_mode:
                 raise DownloadError(
                     f"旧 checkpoint 存储模式为 {existing_storage}，与请求的 {storage_mode} 不符；请使用 --storage-mode auto"
                 )
             eff_storage = str(existing_storage)
+            if expected_sha256 and not state.get("requires_sha256"):
+                # Persist the verification requirement before any new transfer or publication.
+                state["requires_sha256"] = True
+                save_json_atomic(manifest_path, state)
         else:
             existing = {p.name for p in folder.iterdir()}
             if existing != {"lock"}:
                 raise DownloadError("checkpoint 目录包含未知文件，拒绝接管")
             eff_storage = "direct" if storage_mode == "auto" else storage_mode
-            state = dict(expected_meta, completed={})
+            state = dict(expected_meta, completed={}, requires_sha256=bool(expected_sha256))
             if eff_storage == "direct":
                 state["storage"] = "direct"
                 state["partial"] = {}
@@ -1060,23 +1323,39 @@ def run_chunked_download(
                 if not data_path.is_file() or data_path.stat().st_size != total_size:
                     raise DownloadError("data.downloading 大小与源元数据不符，拒绝接管")
             else:
+                # Never turn a missing file into a zero-filled, apparently valid prefix.
+                if state["completed"] or state["partial"]:
+                    state["completed"].clear()
+                    state["partial"].clear()
+                    save_json_atomic(manifest_path, state)
                 _preallocate_file(data_path, total_size)
+            invalid = []
+            for key, rec in state["partial"].items():
+                digest = rec.get("sha256")
+                start = starts[int(key)]
+                if (fetch_part_direct is None or not digest
+                        or sha256_file_range(data_path, start, rec["written"]) != digest):
+                    invalid.append(key)
+            if invalid:
+                for key in invalid:
+                    del state["partial"][key]
+                save_json_atomic(manifest_path, state)
+                _safe_print(f"{progress_prefix}{len(invalid)} 个块内断点缺少有效摘要，将从块首重传", stream=sys.stderr)
         else:
             data_path = folder / "data.downloading"
+            for key, rec in list(state["completed"].items()):
+                part = folder / f"{int(key):06d}.part"
+                if not part.is_file() or part.stat().st_size != rec["bytes"]:
+                    del state["completed"][key]
 
-        initial_done_parts = len(state.get("completed", {}))
-        initial_done_bytes = sum(int(v.get("bytes", 0)) for v in state.get("completed", {}).values())
-        if eff_storage == "direct":
-            for k, v in (state.get("partial") or {}).items():
-                if k not in state.get("completed", {}) and isinstance(v, dict):
-                    w = int(v.get("written", 0))
-                    if w > 0:
-                        initial_done_bytes += w
+        initial_done_parts = len(state["completed"])
+        initial_done_bytes = sum(v["bytes"] for v in state["completed"].values())
+        initial_done_bytes += sum(v["written"] for v in state.get("partial", {}).values())
 
         tty_progress = sys.stderr.isatty() and not progress_prefix
         tracker = _ProgressTracker(
             total_size=total_size,
-            total_parts=len(ranges),
+            total_parts=len(starts),
             initial_done_bytes=initial_done_bytes,
             initial_done_parts=initial_done_parts,
             enabled=tty_progress,
@@ -1084,14 +1363,15 @@ def run_chunked_download(
         )
 
         mutex = threading.Lock()
-        stop = threading.Event()
+        stop = stop_event if stop_event is not None else threading.Event()
         transfer_started = time.monotonic()
         new_completed_bytes = 0
         slot_sem = shared_semaphore or threading.Semaphore(concurrency)
 
         def worker(index: int) -> None:
             nonlocal new_completed_bytes
-            start, end = ranges[index]
+            start = starts[index]
+            end = min(start + chunk_bytes, total_size) - 1
             count = end - start + 1
             final = folder / f"{index:06d}.part"
             pending = folder / f"{index:06d}.pending"
@@ -1114,6 +1394,7 @@ def run_chunked_download(
                 if rec and final.is_file() and final.stat().st_size == count:
                     return
 
+            resumed_at_start = resume_offset
             if not slot_sem.acquire(timeout=0.5):
                 while not stop.is_set():
                     if slot_sem.acquire(timeout=0.5):
@@ -1124,6 +1405,7 @@ def run_chunked_download(
                 for attempt in range(retries + 1):
                     if stop.is_set():
                         return
+                    check_batch_cancelled(shared_semaphore)
                     attempt_ip = get_edge_ip() if get_edge_ip is not None else None
                     attempt_streamed = 0
 
@@ -1165,10 +1447,11 @@ def run_chunked_download(
                                     fh.truncate(count)
                                 fetch_part_direct(index, start, end, count, pending, 0, _on_bytes)
                     except _RetryablePartError as exc:
-                        if eff_storage == "direct" and exc.written_bytes > 0 and (resume_offset + exc.written_bytes) < count:
+                        if eff_storage == "direct" and fetch_part_direct is not None and 0 < exc.written_bytes < count - resume_offset:
                             resume_offset += exc.written_bytes
+                            prefix_sha = sha256_file_range(data_path, start, resume_offset)
                             with mutex:
-                                state.setdefault("partial", {})[str(index)] = {"written": resume_offset}
+                                state["partial"][str(index)] = {"written": resume_offset, "sha256": prefix_sha}
                                 save_json_atomic(manifest_path, state)
                             # Keep progress bar accurate for bytes not saved as partial progress.
                             excess = attempt_streamed - exc.written_bytes
@@ -1192,7 +1475,7 @@ def run_chunked_download(
                             else ""
                         )
                         _safe_print(
-                            f"{progress_prefix}分块 {index + 1}/{len(ranges)} 重试（{attempt + 1}/{retries}）{resume_note}{rot_note}: {exc}",
+                            f"{progress_prefix}分块 {index + 1}/{len(starts)} 重试（{attempt + 1}/{retries}）{resume_note}{rot_note}: {exc}",
                             stream=sys.stderr,
                         )
                         wait_s = 1 if rotated_to else min(2 ** (attempt + 1), 8)
@@ -1209,39 +1492,42 @@ def run_chunked_download(
                         os.replace(pending, final)
 
                     with mutex:
-                        new_completed_bytes += count
+                        new_completed_bytes += count - resumed_at_start
                         state["completed"][str(index)] = {"bytes": count, "sha256": part_sha}
                         if eff_storage == "direct" and isinstance(state.get("partial"), dict):
                             state["partial"].pop(str(index), None)
                         save_json_atomic(manifest_path, state)
                         done_parts = len(state["completed"])
-                        done_bytes = sum(int(v.get("bytes", 0)) for v in state["completed"].values())
+                        done_bytes = initial_done_bytes + new_completed_bytes
                         tracker.set_done_parts(done_parts, done_bytes)
                         if not tty_progress:
                             pct = (done_bytes / total_size) * 100.0 if total_size else 0.0
                             elapsed = max(time.monotonic() - transfer_started, 0.001)
                             rate_mibps = new_completed_bytes / 1_048_576 / elapsed
                             _safe_print(
-                                f"{progress_prefix}完成分块 {done_parts}/{len(ranges)} ({pct:.1f}%, {done_bytes / 1_048_576:.1f}/{total_size / 1_048_576:.1f} MiB, {rate_mibps:.1f} MiB/s)",
+                                f"{progress_prefix}完成分块 {done_parts}/{len(starts)} ({pct:.1f}%, {done_bytes / 1_048_576:.1f}/{total_size / 1_048_576:.1f} MiB, {rate_mibps:.1f} MiB/s)",
                                 stream=sys.stderr,
                             )
                     return
+            except BaseException:
+                # Signal queued workers before releasing this slot. Waiting for the
+                # coordinator to consume the failed future can start another request.
+                stop.set()
+                raise
             finally:
                 slot_sem.release()
 
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = [pool.submit(worker, i) for i in range(len(ranges))]
-            try:
-                for future in as_completed(futures):
-                    future.result()
-            except BaseException:
-                stop.set()
-                for future in futures:
-                    future.cancel()
-                tracker.clear_line()
-                raise
+        try:
+            for _ in bounded_map(worker, range(len(starts)), concurrency, stop):
+                pass
+        except BaseException:
+            tracker.clear_line()
+            raise
 
         tracker.finish()
+        check_batch_cancelled(shared_semaphore)
+        if stop.is_set():
+            raise DownloadError("分块传输已停止，保留断点")
         transfer_finished = time.monotonic()
         if recheck_source is not None:
             after_identity = recheck_source()
@@ -1254,9 +1540,8 @@ def run_chunked_download(
             if data_path.is_symlink() or not data_path.is_file() or data_path.stat().st_size != total_size:
                 raise DownloadError("data.downloading 大小与源总大小不符")
             with data_path.open("r+b") as data_stream:
-                for i in range(len(ranges)):
-                    start, end = ranges[i]
-                    count = end - start + 1
+                for i, start in enumerate(starts):
+                    count = min(chunk_bytes, total_size - start)
                     data_stream.seek(start)
                     remaining = count
                     part_hash = hashlib.sha256()
@@ -1280,18 +1565,14 @@ def run_chunked_download(
             if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
                 raise DownloadError(f"整文件 SHA-256 校验失败: 期望 {expected_sha256}，实际 {actual_sha}")
 
-            try:
-                os.link(data_path, dest)
-            except OSError:
-                if dest.exists():
-                    raise DownloadError(f"目标已存在，拒绝覆盖: {dest}") from None
-                os.replace(data_path, dest)
+            check_batch_cancelled(shared_semaphore)
+            publish_file(data_path, dest)
         else:
             fd, assembly_name = tempfile.mkstemp(prefix=f".{dest.name}.assembling-", dir=dest.parent)
             assembly = Path(assembly_name)
             try:
                 with os.fdopen(fd, "wb") as out_stream:
-                    for i in range(len(ranges)):
+                    for i in range(len(starts)):
                         part_file = folder / f"{i:06d}.part"
                         if part_file.is_symlink():
                             raise DownloadError("分块文件不得为软链接")
@@ -1314,12 +1595,8 @@ def run_chunked_download(
                 if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
                     raise DownloadError(f"整文件 SHA-256 校验失败: 期望 {expected_sha256}，实际 {actual_sha}")
 
-                try:
-                    os.link(assembly, dest)
-                except OSError:
-                    if dest.exists():
-                        raise DownloadError(f"目标已存在，拒绝覆盖: {dest}") from None
-                    os.replace(assembly, dest)
+                check_batch_cancelled(shared_semaphore)
+                publish_file(assembly, dest)
             finally:
                 assembly.unlink(missing_ok=True)
 
@@ -1328,9 +1605,9 @@ def run_chunked_download(
             on_complete_cleanup()
         if eff_storage == "direct":
             data_path.unlink(missing_ok=True)
-        for i in range(len(ranges)):
-            (folder / f"{i:06d}.part").unlink(missing_ok=True)
-            (folder / f"{i:06d}.pending").unlink(missing_ok=True)
+        if eff_storage == "parts":
+            for i in range(len(starts)):
+                (folder / f"{i:06d}.part").unlink(missing_ok=True)
         manifest_path.unlink(missing_ok=True)
 
     # Remove lock file and checkpoint directory after releasing the lock handle (required on Windows).
@@ -1417,6 +1694,7 @@ def fetch_http_range_to_offset(
     target_offset: int,
     headers: dict[str, str] | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    validator: HttpValidator | None = None,
 ) -> None:
     """Stream one HTTP 206 Range slice directly into target at target_offset, preserving verified partial bytes on retryable drop."""
     expected_cr = f"bytes {start}-{end}/{total_size}"
@@ -1430,6 +1708,7 @@ def fetch_http_range_to_offset(
         expected_content_range=expected_cr,
         max_bytes=count,
         on_bytes=on_bytes,
+        validator=validator,
     )
     if resp.rc == 0 and resp.status == 206:
         if resp.headers.get("content-range") != expected_cr:

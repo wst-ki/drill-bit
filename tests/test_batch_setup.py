@@ -233,7 +233,8 @@ class BatchAndSetupTests(unittest.TestCase):
 
                 out_file = td / "scene_pulled.tif"
                 buf_pull = io.StringIO()
-                with patch.dict(os.environ, {"DRILL_CONFIG": str(cfg_path)}), redirect_stdout(buf_pull):
+                with patch.dict(os.environ, {"DRILL_CONFIG": str(cfg_path), "DRILL_NO_DEFAULT_CONFIG": "0",
+                                             "DRILL_CF_TOKEN": ""}), redirect_stdout(buf_pull):
                     rc_pull = cli_main(
                         [
                             "pull",

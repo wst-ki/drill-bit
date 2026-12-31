@@ -54,20 +54,60 @@ pub struct SourceTarget {
     pub headers: HashMap<String, String>,
 }
 
+pub fn validate_sha256(value: &str) -> Result<String> {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DrillError::Source(
+            "SHA-256 必须是 64 位十六进制字符串".to_string(),
+        ));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+pub(crate) fn validate_output_name(name: String) -> Result<String> {
+    if name.trim().is_empty()
+        || matches!(name.as_str(), "." | "..")
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(|c| (c as u32) < 32)
+    {
+        return Err(DrillError::Source(
+            "output_name 必须是单个有效文件名，不得包含路径".to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Reserve case variants together on platforms with case-insensitive defaults.
+pub(crate) fn output_name_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 pub fn validate_url(raw: &str, allow_http: bool, label: &str) -> Result<String> {
     let trimmed = raw.trim();
+    let authority = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    if authority.is_empty() || trimmed.contains('\\') || trimmed.chars().any(|c| (c as u32) < 32) {
+        return Err(DrillError::Source(format!(
+            "{label} 包含无效主机、端口或控制字符"
+        )));
+    }
     let parsed = Url::parse(trimmed).map_err(|_| {
         let scheme_hint = if allow_http { "HTTP(S)" } else { "HTTPS" };
         DrillError::Source(format!("{label} 必须是有效的 {scheme_hint} 地址"))
     })?;
     let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
-    if !scheme_ok || parsed.host_str().is_none() {
+    if !scheme_ok || parsed.host_str().is_none() || parsed.port() == Some(0) {
         let scheme_hint = if allow_http { "HTTP(S)" } else { "HTTPS" };
         return Err(DrillError::Source(format!(
             "{label} 必须是有效的 {scheme_hint} 地址"
         )));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(DrillError::Source(format!(
             "{label} 不得在 URL 中内嵌用户名或密码"
         )));
@@ -76,7 +116,7 @@ pub fn validate_url(raw: &str, allow_http: bool, label: &str) -> Result<String> 
 }
 
 pub fn validate_base_origin(raw: &str, allow_http: bool, label: &str) -> Result<String> {
-    let cleaned = raw.trim().trim_end_matches('/').to_string();
+    let cleaned = validate_url(raw.trim().trim_end_matches('/'), allow_http, label)?;
     let parsed = Url::parse(&cleaned).map_err(|_| {
         let scheme_hint = if allow_http { "HTTP(S)" } else { "HTTPS" };
         DrillError::Source(format!("{label} 必须是有效的 {scheme_hint} 域名"))
@@ -117,15 +157,21 @@ pub fn infer_output_name(source: &str) -> Result<String> {
             .unwrap_or("")
             .to_string()
     } else {
-        let parsed = Url::parse(source)
-            .map_err(|_| DrillError::Source(format!("无法解析来源路径: {source}")))?;
-        parsed
-            .path()
-            .trim_end_matches('/')
-            .rsplit('/')
+        let parsed =
+            Url::parse(source).map_err(|_| DrillError::Source("无法解析来源路径".to_string()))?;
+        // Keep the original spelling (including CJK and existing percent escapes)
+        // for the filename shared with Python. URL normalisation is for transport only.
+        let path = source
+            .split(['?', '#'])
             .next()
-            .unwrap_or("")
-            .to_string()
+            .and_then(|s| s.split_once("://"))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map_or(parsed.path(), |(_, raw_path)| raw_path)
+            .trim_end_matches('/');
+        if path.is_empty() && matches!(parsed.scheme(), "http" | "https") {
+            return Ok("download.bin".to_string());
+        }
+        path.rsplit('/').next().unwrap_or("").to_string()
     };
     if raw_name.is_empty()
         || raw_name == "."
@@ -133,11 +179,11 @@ pub fn infer_output_name(source: &str) -> Result<String> {
         || raw_name.contains('/')
         || raw_name.contains('\\')
     {
-        return Err(DrillError::Source(format!(
-            "无法从来源推断安全的文件名，请显式指定输出路径: {source}"
-        )));
+        return Err(DrillError::Source(
+            "无法从来源推断安全的文件名，请在清单中指定 output_name".to_string(),
+        ));
     }
-    Ok(raw_name)
+    validate_output_name(raw_name)
 }
 
 pub fn build_upstream_headers(
@@ -147,7 +193,8 @@ pub fn build_upstream_headers(
     extra_headers: &[String],
 ) -> Result<HashMap<String, String>> {
     let mut headers = HashMap::new();
-    if let Some(token) = read_secret(bearer_file, false, bearer_env, false, "源站 Bearer Token")? {
+    if let Some(token) = read_secret(bearer_file, false, bearer_env, false, "源站 Bearer Token")?
+    {
         headers.insert("Authorization".to_string(), format!("Bearer {token}"));
     }
     if let Some(cookie) = read_secret(cookie_file, false, None, false, "源站 Cookie")? {
@@ -172,7 +219,11 @@ pub fn build_upstream_headers(
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum ManifestFile {
-    Wrapped { items: Vec<ManifestEntry> },
+    Wrapped {
+        items: Vec<ManifestEntry>,
+        #[serde(default)]
+        incomplete_count: u64,
+    },
     List(Vec<ManifestEntry>),
 }
 
@@ -197,13 +248,22 @@ pub fn load_targets(
     allow_http: bool,
     headers: &HashMap<String, String>,
 ) -> Result<Vec<SourceTarget>> {
+    load_target_batch(target, list_file, allow_http, headers).map(|(targets, _)| targets)
+}
+
+pub(crate) fn load_target_batch(
+    target: Option<&str>,
+    list_file: Option<&Path>,
+    allow_http: bool,
+    headers: &HashMap<String, String>,
+) -> Result<(Vec<SourceTarget>, u64)> {
     if target.is_some() == list_file.is_some() {
         return Err(DrillError::Source(
             "请二选一提供单个目标（URL 或 OpenList 路径）或批量清单文件".to_string(),
         ));
     }
     if let Some(single) = target {
-        return Ok(vec![parse_single_target(single, allow_http, headers)?]);
+        return Ok((vec![parse_single_target(single, allow_http, headers)?], 0));
     }
     let path = crate::config::expand_tilde(list_file.expect("checked"));
     if !path.is_file() {
@@ -213,9 +273,10 @@ pub fn load_targets(
         )));
     }
     let raw_text = std::fs::read_to_string(&path)?;
+    let raw_text = raw_text.trim_start_matches('\u{feff}');
     let trimmed = raw_text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return parse_json_manifest(&raw_text, allow_http, headers);
+        return parse_json_manifest(raw_text, allow_http, headers);
     }
     let mut targets = Vec::new();
     for line in raw_text.lines() {
@@ -231,7 +292,7 @@ pub fn load_targets(
             path.display()
         )));
     }
-    Ok(targets)
+    Ok((targets, 0))
 }
 
 fn parse_single_target(
@@ -276,15 +337,20 @@ fn parse_json_manifest(
     raw_text: &str,
     allow_http: bool,
     headers: &HashMap<String, String>,
-) -> Result<Vec<SourceTarget>> {
+) -> Result<(Vec<SourceTarget>, u64)> {
     let parsed: ManifestFile = serde_json::from_str(raw_text)
         .map_err(|_| DrillError::Source("JSON 清单解析失败".to_string()))?;
-    let entries = match parsed {
-        ManifestFile::Wrapped { items } => items,
-        ManifestFile::List(items) => items,
+    let (entries, incomplete) = match parsed {
+        ManifestFile::Wrapped {
+            items,
+            incomplete_count,
+        } => (items, incomplete_count),
+        ManifestFile::List(items) => (items, 0),
     };
     if entries.is_empty() {
-        return Err(DrillError::Source("JSON 清单必须包含非空 items 列表".to_string()));
+        return Err(DrillError::Source(
+            "JSON 清单必须包含非空 items 列表".to_string(),
+        ));
     }
     let mut targets = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -301,13 +367,11 @@ fn parse_json_manifest(
                 size,
                 sha256,
             } => {
-                let (kind, src) = if let Some(sp) = staged_path.as_ref().filter(|s| s.starts_with('/'))
+                let (kind, src) = if let Some(sp) =
+                    staged_path.as_ref().filter(|s| s.starts_with('/'))
                 {
                     (TargetKind::OpenList, sp.clone())
-                } else if let Some(sp) = staged_path
-                    .as_ref()
-                    .filter(|s| is_rclone_remote_path(s))
-                {
+                } else if let Some(sp) = staged_path.as_ref().filter(|s| is_rclone_remote_path(s)) {
                     (TargetKind::Rclone, sp.trim().to_string())
                 } else if let Some(u) = url.or(source_url) {
                     (TargetKind::Http, validate_url(&u, allow_http, "URL")?)
@@ -317,11 +381,7 @@ fn parse_json_manifest(
                     ));
                 };
                 let out_name = match output_name.or(output) {
-                    Some(n) => Path::new(&n)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .ok_or_else(|| DrillError::Source("无效的输出文件名".to_string()))?
-                        .to_string(),
+                    Some(n) => validate_output_name(n)?,
                     None => infer_output_name(&src)?,
                 };
                 targets.push(SourceTarget {
@@ -329,11 +389,11 @@ fn parse_json_manifest(
                     source: src,
                     output_name: Some(out_name),
                     expected_size: size,
-                    expected_sha256: sha256,
+                    expected_sha256: sha256.as_deref().map(validate_sha256).transpose()?,
                     headers: headers.clone(),
                 });
             }
         }
     }
-    Ok(targets)
+    Ok((targets, incomplete))
 }

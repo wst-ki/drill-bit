@@ -25,6 +25,16 @@ python3 benchmarks/ablation_onedrive.py --mock --output outputs/ablation/onedriv
 python3 benchmarks/summarize.py --input-dir outputs/ablation --sanitize
 ```
 
+#### 可选的大文件偏移测试
+
+`large_offsets.py` 在回环地址按需生成数据，无需下载真实影像。默认由 Python 标准库写入，在 2 GiB 后断流，再由 Rust 接续，直至写完 4 GiB 之后的 12,345 字节。会检查所有数据请求是否连续、无重复，核对整文件摘要和断点回收情况。临时目录需要至少 4.1 GiB 可用空间。快速模式只检验流程，不覆盖 32 位偏移边界。
+
+```bash
+mkdir -p outputs
+python3 benchmarks/large_offsets.py --quick --writer rust --reader python-curl
+python3 benchmarks/large_offsets.py --temp-dir ./outputs --output outputs/large-offsets.json
+```
+
 ### 2. 使用本地私有 profile 跑真实网络 / CF / OpenList / OneDrive 对比
 
 将 [profile.example.json](profile.example.json) 复制到 `~/.config/drill-bit/bench-profile.json`（**不要提交进公开仓库**），填入你自己的域名、凭据文件路径与远端路径：

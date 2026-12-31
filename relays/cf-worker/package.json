@@ -1,17 +1,21 @@
 {
   "name": "drill-bit-cf-worker",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "types": "wrangler types",
     "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "test:runtime": "node --test tests/runtime.mjs",
     "build:bundle": "node scripts/build-bundle.mjs",
     "check:bundle": "node scripts/build-bundle.mjs --check"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260401.0",
+    "miniflare": "5.20261216.0",
     "typescript": "^5.8.0",
     "wrangler": "^4.0.0"
   }

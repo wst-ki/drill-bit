@@ -6,13 +6,14 @@ Install the prebuilt Rust `drill.exe` CLI binary from wst-ki/drill-bit GitHub Re
 irm https://raw.githubusercontent.com/wst-ki/drill-bit/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-.\install.ps1 -Version v0.3.1 -AddToPath
+.\install.ps1 -Version v0.4.0 -AddToPath
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "latest",
     [string]$Dir = (Join-Path $env:LOCALAPPDATA "drill-bit\bin"),
     [string]$Mirror = "",
+    [string]$FromDir = "",
     [switch]$AddToPath
 )
 
@@ -27,6 +28,9 @@ if ([Environment]::Is64BitOperatingSystem -eq $false) {
     throw "Unsupported Windows architecture (64-bit x86_64 required). Use Python CLI: python scripts/drill.py --help"
 }
 
+if ($FromDir -and ($Version -eq "latest" -or $Mirror)) {
+    throw "Use -FromDir with an explicit -Version and without -Mirror."
+}
 if ($Version -eq "latest") {
     $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
     $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "drill-bit-installer" }
@@ -38,6 +42,9 @@ if ($Version -eq "latest") {
     $Tag = $Version
 }
 
+if ($Tag -notmatch '^[a-zA-Z0-9._-]+$') {
+    throw "Invalid release tag."
+}
 $Archive = "drill-$Tag-$Target.zip"
 if ([string]::IsNullOrWhiteSpace($Mirror)) {
     $DlRoot = "https://github.com/$Repo/releases/download/$Tag"
@@ -54,8 +61,13 @@ try {
     $ExtractDir = Join-Path $TmpDir "extract"
 
     Write-Host "Downloading $Archive ($Tag)..."
-    Invoke-WebRequest -Uri "$DlRoot/$Archive" -OutFile $ArchivePath -UseBasicParsing
-    Invoke-WebRequest -Uri "$DlRoot/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    if ($FromDir) {
+        Copy-Item -LiteralPath (Join-Path $FromDir $Archive) -Destination $ArchivePath
+        Copy-Item -LiteralPath (Join-Path $FromDir "SHA256SUMS.txt") -Destination $SumsPath
+    } else {
+        Invoke-WebRequest -Uri "$DlRoot/$Archive" -OutFile $ArchivePath -UseBasicParsing
+        Invoke-WebRequest -Uri "$DlRoot/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    }
 
     $ExpectedSha = $null
     foreach ($Line in Get-Content -Path $SumsPath -Encoding UTF8) {
@@ -87,6 +99,9 @@ try {
 
     Write-Host "Installed: $BinDest"
     & $BinDest --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "The installed drill.exe failed its version check."
+    }
 
     if ($AddToPath) {
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

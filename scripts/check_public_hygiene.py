@@ -24,6 +24,8 @@ FORBIDDEN_DIR_PREFIXES = (
     "outputs/",
     "secrets/",
     ".venv/",
+    "drill-stage-bundle/",
+    "stage-bundle/",
 )
 
 FORBIDDEN_EXACT_PATHS = {
@@ -39,6 +41,19 @@ FORBIDDEN_FILENAME_PATTERNS = (
     "auth.json",
     "token.json",
     "*_token.json",
+    "*.token",
+    "openlist.pass",
+    "config.json",
+    "pull.json",
+    "rclone.conf",
+    "stage_plan.json",
+    "staged_manifest.json",
+    "failed_manifest.json",
+    "failed_manifest.*.json",
+    "failed_stage.json",
+    "failed_stage.*.json",
+    "RUN_IN_COLAB.md",
+    "urls.txt",
     "credentials*.json",
     ".DS_Store",
 )
@@ -67,6 +82,8 @@ def is_forbidden_path(rel_path: str) -> str | None:
         normalized = normalized[2:]
     if normalized in FORBIDDEN_EXACT_PATHS:
         return f"forbidden private path: {normalized}"
+    if any(part.endswith(".drill-parts") for part in PurePosixPath(normalized).parts):
+        return f"forbidden transfer checkpoint: {normalized}"
     for prefix in FORBIDDEN_DIR_PREFIXES:
         if normalized.startswith(prefix):
             return f"forbidden private directory ({prefix}): {normalized}"
@@ -95,24 +112,15 @@ def scan_text(text: str, *, context: str, blocklist: Iterable[str] = ()) -> list
 
 
 def scan_repo(repo_root: Path, *, blocklist: Iterable[str] = (), staged_only: bool = False) -> list[str]:
-    args = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"] if staged_only else ["ls-files"]
+    args = (["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"] if staged_only
+            else ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
     proc = subprocess.run(
         ["git", "-C", str(repo_root), *args],
         capture_output=True,
-        text=True,
         check=True,
     )
-    files = [line for line in proc.stdout.splitlines() if line]
-    if not staged_only:
-        untracked = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        for line in untracked.stdout.splitlines():
-            if line and line not in files:
-                files.append(line)
+    # -z prevents Git from quoting UTF-8 paths, tabs and newlines.
+    files = [os.fsdecode(name) for name in proc.stdout.split(b"\0") if name]
 
     violations: list[str] = []
     for rel in files:
@@ -121,14 +129,19 @@ def scan_repo(repo_root: Path, *, blocklist: Iterable[str] = (), staged_only: bo
             violations.append(reason)
             continue
         p = repo_root / rel
-        if p.is_file() and not p.is_symlink():
+        if staged_only:
+            # The index may differ from the working file after a partial add.
+            raw = subprocess.run(
+                ["git", "-C", str(repo_root), "cat-file", "blob", f":{rel}"],
+                check=True, capture_output=True,
+            ).stdout
+        elif p.is_file() and not p.is_symlink():
             raw = p.read_bytes()
-            if b"\x00" in raw:
-                continue
-            # Skip self pattern definitions
-            if rel == "scripts/check_public_hygiene.py":
-                continue
-            violations.extend(scan_text(raw.decode("utf-8", errors="replace"), context=rel, blocklist=blocklist))
+        else:
+            continue
+        if b"\x00" in raw or rel == "scripts/check_public_hygiene.py":
+            continue
+        violations.extend(scan_text(raw.decode("utf-8", errors="replace"), context=rel, blocklist=blocklist))
     return violations
 
 

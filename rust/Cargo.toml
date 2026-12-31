@@ -1,6 +1,6 @@
 [package]
 name = "drill-bit"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Modular remote-sensing and scientific large-file transfer CLI (CF Workers/R2, OpenList, Colab+rclone)."
 license = "MIT"
@@ -20,3 +20,9 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net", "signal"] }
 url = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

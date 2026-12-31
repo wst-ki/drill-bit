@@ -6,16 +6,19 @@ use std::process::Command;
 use serde_json::{json, Value};
 
 use crate::config::{
-    expand_tilde, read_secret, AppConfig, ChunkSizeSetting, RelayConfig,
-    DEFAULT_LOW_SPEED_LIMIT, DEFAULT_LOW_SPEED_TIME, DEFAULT_MAX_R2_INFLIGHT_GIB, DEFAULT_RETRIES,
-    DEFAULT_TIMEOUT_SECONDS,
+    expand_tilde, read_secret, AppConfig, ChunkSizeSetting, RelayConfig, DEFAULT_LOW_SPEED_LIMIT,
+    DEFAULT_LOW_SPEED_TIME, DEFAULT_MAX_R2_INFLIGHT_GIB, DEFAULT_RETRIES, DEFAULT_TIMEOUT_SECONDS,
 };
 use crate::doctor::{format_doctor_report, run_doctor, DoctorOptions, DEFAULT_DOCTOR_TARGET};
 use crate::error::{DrillError, Result};
+use crate::manifest::write_private_text;
 use crate::source::validate_base_origin;
 
 const RELAY_MENU: &[(&str, &str)] = &[
-    ("cf-proxy", "Cloudflare Worker 零 R2 流式透传（推荐，免绑卡，速度最快）"),
+    (
+        "cf-proxy",
+        "Cloudflare Worker 零 R2 流式透传（推荐，免绑卡，速度最快）",
+    ),
     ("cf-r2", "Cloudflare Worker + R2 分块缓冲（峰值 <= 5 GiB）"),
     ("colab-rclone", "零 CF / 零域名 OneDrive + rclone 直拉"),
     ("openlist", "OpenList 挂载网盘 + 自定义 CF 域名"),
@@ -41,62 +44,56 @@ pub struct SetupOptions<'a> {
     pub allow_http: bool,
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(DrillError::Config(format!(
-                "拒绝写入软链接目标: {}",
-                path.display()
-            )));
-        }
+pub(crate) fn config_output_path(
+    output: &Path,
+    force: bool,
+    inputs: &[Option<&Path>],
+) -> Result<PathBuf> {
+    let dest = std::env::current_dir()?.join(expand_tilde(output));
+    if dest.is_symlink() || (dest.exists() && !dest.is_file()) {
+        return Err(DrillError::Config(format!(
+            "配置文件必须是普通文件: {}",
+            dest.display()
+        )));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    if name.eq_ignore_ascii_case("transit.token")
+        || name.eq_ignore_ascii_case("openlist.pass")
+        || (dest.exists() && inputs.iter().flatten().any(|p| same_path(p, &dest)))
+    {
+        return Err(DrillError::Config("配置文件路径不能与凭据文件相同".into()));
+    }
+    if dest.exists() && !force {
+        return Err(DrillError::Config(format!(
+            "配置文件已存在，拒绝覆盖: {}（可用 --force 覆盖）",
+            dest.display()
+        )));
+    }
+    Ok(dest)
+}
+
+fn same_path(source: &Path, dest: &Path) -> bool {
+    matches!((expand_tilde(source).canonicalize(), dest.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn save_credential(dest: &Path, content: &str, source: Option<&Path>, force: bool) -> Result<()> {
+    if dest.exists() && !force {
         #[cfg(unix)]
-        {
+        let private = {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            dest.metadata()?.permissions().mode() & 0o077 == 0
+        };
+        #[cfg(not(unix))]
+        let private = true;
+        if private && !dest.is_symlink() && source.is_some_and(|p| same_path(p, dest)) {
+            return Ok(());
         }
+        return Err(DrillError::Config(format!(
+            "凭据文件已存在，请使用新目录或 --force: {}",
+            dest.display()
+        )));
     }
-    let tmp = path.with_extension(format!(
-        "{}tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("{e}."))
-            .unwrap_or_default()
-    ));
-    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
-        if meta.file_type().is_symlink() {
-            return Err(DrillError::Config(format!(
-                "临时文件不得为软链接: {}",
-                tmp.display()
-            )));
-        }
-    }
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    std::fs::rename(&tmp, path)?;
+    write_private_text(dest, &format!("{content}\n"), force)?;
     Ok(())
 }
 
@@ -161,15 +158,15 @@ fn detect_rclone_remotes() -> Vec<String> {
 }
 
 pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
-    let dest = expand_tilde(opts.output);
-    if dest.exists() && !opts.force {
-        return Err(DrillError::Config(format!(
-            "配置文件已存在，拒绝覆盖: {}（可用 --force 覆盖）",
-            dest.display()
-        )));
-    }
+    let dest = config_output_path(
+        opts.output,
+        opts.force,
+        &[opts.cf_token_file, opts.password_file],
+    )?;
     if !(1..=16).contains(&opts.concurrency) {
-        return Err(DrillError::Config("concurrency 必须在 1..16 之间".to_string()));
+        return Err(DrillError::Config(
+            "concurrency 必须在 1..16 之间".to_string(),
+        ));
     }
 
     let interactive = !opts.non_interactive && io::stdin().is_terminal();
@@ -194,12 +191,16 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
             }
         }
         None => {
-            return Err(DrillError::Config("非交互模式下必须指定 --relay".to_string()));
+            return Err(DrillError::Config(
+                "非交互模式下必须指定 --relay".to_string(),
+            ));
         }
     };
 
     if !RELAY_MENU.iter().any(|(name, _)| *name == chosen_relay) {
-        return Err(DrillError::Config(format!("不支持的中转模块: {chosen_relay}")));
+        return Err(DrillError::Config(format!(
+            "不支持的中转模块: {chosen_relay}"
+        )));
     }
 
     let cfg_dir = dest.parent().unwrap_or_else(|| Path::new("."));
@@ -209,18 +210,20 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
     let mut eff_worker_url: Option<String> = None;
     let mut eff_openlist_url: Option<String> = None;
     let mut eff_concurrency = opts.concurrency;
-    let mut eff_edge_race = opts
-        .edge_race
-        .unwrap_or_else(|| matches!(chosen_relay.as_str(), "cf-proxy" | "cf-r2" | "openlist"));
+    let mut eff_edge_race = opts.edge_race.unwrap_or(matches!(
+        chosen_relay.as_str(),
+        "cf-proxy" | "cf-r2" | "openlist"
+    ));
     let mut relays_map: HashMap<String, RelayConfig> = HashMap::new();
 
     match chosen_relay.as_str() {
         "cf-proxy" | "cf-r2" => {
             let raw_url = match opts.worker_url {
                 Some(u) => u.to_string(),
-                None if interactive => {
-                    prompt_line("2) 输入 Cloudflare Worker 自定义域名（如 https://drill.example.com）", "")
-                }
+                None if interactive => prompt_line(
+                    "2) 输入 Cloudflare Worker 自定义域名（如 https://drill.example.com）",
+                    "",
+                ),
                 None => {
                     return Err(DrillError::Config(format!(
                         "{chosen_relay} 需要 --worker-url"
@@ -238,21 +241,26 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
                 "CF Worker TRANSIT_TOKEN",
             )?;
             if cf_token_val.is_none() && interactive {
-                let entered =
-                    prompt_secret("输入 TRANSIT_TOKEN（掩码输入，将保存至 0600 文件，不会写入 config.json）");
+                let entered = prompt_secret(
+                    "输入 TRANSIT_TOKEN（掩码输入，将保存至 0600 文件，不会写入 config.json）",
+                );
                 if !entered.is_empty() {
                     cf_token_val = Some(entered);
                 }
             }
             if let Some(tok) = &cf_token_val {
                 if tok.is_empty() || tok.contains('\n') || tok.contains('\r') {
-                    return Err(DrillError::Config("CF Worker TRANSIT_TOKEN 格式无效".to_string()));
+                    return Err(DrillError::Config(
+                        "CF Worker TRANSIT_TOKEN 格式无效".to_string(),
+                    ));
                 }
                 let tf = cfg_dir.join("transit.token");
-                write_private_file(&tf, &format!("{tok}\n"))?;
+                save_credential(&tf, tok, opts.cf_token_file, opts.force)?;
                 token_file_saved = Some(tf);
             } else if !opts.non_interactive {
-                return Err(DrillError::Config("缺少 CF Worker TRANSIT_TOKEN".to_string()));
+                return Err(DrillError::Config(
+                    "缺少 CF Worker TRANSIT_TOKEN".to_string(),
+                ));
             }
 
             if interactive && opts.edge_race.is_none() {
@@ -263,9 +271,7 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
                 chosen_relay.clone(),
                 RelayConfig {
                     worker_url: Some(valid_url),
-                    token_file: token_file_saved
-                        .as_ref()
-                        .map(|p| p.display().to_string()),
+                    token_file: token_file_saved.as_ref().map(|p| p.display().to_string()),
                     token_env: Some("DRILL_CF_TOKEN".to_string()),
                     resolve_ip: None,
                     ..Default::default()
@@ -275,9 +281,10 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
         "openlist" => {
             let raw_url = match opts.base_url {
                 Some(u) => u.to_string(),
-                None if interactive => {
-                    prompt_line("2) 输入 OpenList 实例域名（如 https://openlist.example.com）", "")
-                }
+                None if interactive => prompt_line(
+                    "2) 输入 OpenList 实例域名（如 https://openlist.example.com）",
+                    "",
+                ),
                 None => return Err(DrillError::Config("openlist 需要 --base-url".to_string())),
             };
             let valid_url = validate_base_origin(&raw_url, opts.allow_http, "openlist-base-url")?;
@@ -303,7 +310,7 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
             }
             if let Some(pw) = &pw_val {
                 let pf = cfg_dir.join("openlist.pass");
-                write_private_file(&pf, &format!("{pw}\n"))?;
+                save_credential(&pf, pw, opts.password_file, opts.force)?;
                 password_file_saved = Some(pf);
             }
 
@@ -340,7 +347,10 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
                         .first()
                         .map(|r| format!("{r}remote-sensing-staging"))
                         .unwrap_or_else(|| "onedrive:remote-sensing-staging".to_string());
-                    prompt_line("2) 输入默认 rclone 远端路径（如 onedrive:remote-sensing-staging）", &def)
+                    prompt_line(
+                        "2) 输入默认 rclone 远端路径（如 onedrive:remote-sensing-staging）",
+                        &def,
+                    )
                 }
                 None => {
                     return Err(DrillError::Config(
@@ -369,7 +379,10 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
         "direct" => {
             eff_edge_race = false;
             if interactive {
-                let raw_c = prompt_line("2) 输入默认并发线程数 (1..16)", &eff_concurrency.to_string());
+                let raw_c = prompt_line(
+                    "2) 输入默认并发线程数 (1..16)",
+                    &eff_concurrency.to_string(),
+                );
                 if let Ok(n) = raw_c.parse::<usize>() {
                     if (1..=16).contains(&n) {
                         eff_concurrency = n;
@@ -395,7 +408,7 @@ pub async fn run_setup(opts: SetupOptions<'_>) -> Result<(Value, i32)> {
     let json_text = serde_json::to_string_pretty(&app_cfg)
         .map_err(|e| DrillError::Config(format!("配置序列化失败: {e}")))?
         + "\n";
-    write_private_file(&dest, &json_text)?;
+    write_private_text(&dest, &json_text, opts.force)?;
 
     let next_cmd = "drill pull https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/50/S/KA/2026/12/S2A_50SKA_20261206_0_L2A/B04.tif";
     let mut result = json!({
